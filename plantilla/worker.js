@@ -179,6 +179,8 @@ export default {
     }
     await parkingTimer(env);
     await daily(env, event.scheduledTime);
+    try { await weeklyPush(env, event.scheduledTime); } catch (e) { console.error('semanal', e); }
+    try { await outingPush(env); } catch (e) { console.error('escapada', e); }
     try { await geoBackfill(env); } catch (e) { console.error('geo', e); }
     try { await elevBackfill(env); } catch (e) { console.error('elev', e); }
     try { // una sola vez: repartir los litros reales en los depósitos ya cerrados
@@ -795,9 +797,6 @@ async function daily(env, when) {
       });
     }
   } catch (e) { console.error('mantenimiento', e); }
-  if (local.getUTCDay() === 1) {
-    try { await sendPushAll(env, await weeklySummary(env)); } catch (e) { console.error('semanal', e); }
-  }
   if (local.getUTCDate() === 1) {
     try {
       const prev = new Date(Date.UTC(local.getUTCFullYear(), local.getUTCMonth() - 1, 1)).toISOString().slice(0, 7);
@@ -1032,8 +1031,25 @@ async function getRefuels(env) {
       if (x.ts >= y0) { extra98_year += x.extra98; l98_year += x.litres; }
     }
   }
+  // En qué se va la gasolina (últimos 60 días, sin circuito): cortos con el motor frío, ciudad y carretera
+  let split = null;
+  try {
+    const since = Date.now() - 60 * 864e5;
+    const { results: tr } = await env.DB.prepare('SELECT km, avg_speed, fuel_used_l, start_ts FROM trips WHERE start_ts >= ? AND COALESCE(track, 0) = 0 AND fuel_used_l > 0').bind(since).all();
+    if (tr.length >= 5) {
+      const price = await priceFinder(env);
+      const cats = { cortos: { label: 'Cortos (menos de 8 km)', km: 0, l: 0, eur: 0, n: 0 }, ciudad: { label: 'Ciudad', km: 0, l: 0, eur: 0, n: 0 }, carretera: { label: 'Carretera y autovía', km: 0, l: 0, eur: 0, n: 0 } };
+      for (const t of tr) {
+        const c = cats[t.km < 8 ? 'cortos' : (t.avg_speed || 0) < 45 ? 'ciudad' : 'carretera'];
+        c.km += t.km; c.l += t.fuel_used_l; c.eur += t.fuel_used_l * price(t.start_ts); c.n++;
+      }
+      const days = Math.max(7, (Date.now() - Math.min(...tr.map(t => t.start_ts))) / 864e5);
+      split = Object.entries(cats).filter(([, c]) => c.n).map(([k, c]) => ({ k, label: c.label, n: c.n, km: Math.round(c.km), l100: c.km ? round(c.l / c.km * 100, 1) : null,
+        eur_month: round(c.eur / days * 30, 2), eur_km: c.km ? round(c.eur / c.km * 100, 1) : null }));
+    }
+  } catch (e) { console.error('split', e); }
   return { refuels: list, avg_l100: totalKm ? round((totalUsed / totalKm) * 100, 1) : null, tank_l: TANK_L, tank, prev_tank,
-    spread98, extra98_year: round(extra98_year, 2), l98_year: round(l98_year, 1) };
+    spread98, extra98_year: round(extra98_year, 2), l98_year: round(l98_year, 1), split };
 }
 
 // Calibra el aforador: litros reales del repostaje frente a lo que marcó el depósito desde el anterior lleno
@@ -2465,28 +2481,67 @@ async function tripRecords(env) {
   return { top_speed: top, best_eff: eff, longest, top_rpm: rpm };
 }
 
+// Resumen semanal: domingo a las 21:00 (hora de España), comparado con la semana anterior
+async function weeklyPush(env, when) {
+  const local = new Date(when + 3600e3);
+  if (local.getUTCDay() !== 0 || local.getUTCHours() !== 21) return;
+  const day = local.toISOString().slice(0, 10);
+  const row = await env.DB.prepare("SELECT v FROM kv WHERE k = 'weekly_sent'").first();
+  if (row && row.v === day) return;
+  await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('weekly_sent', ?)").bind(day).run();
+  const w = await weeklySummary(env);
+  if (w) await sendPushAll(env, w);
+}
+async function weekStats(env, a, b, price) {
+  const { results } = await env.DB.prepare('SELECT km, fuel_used_l, start_ts, duration_s, max_speed FROM trips WHERE start_ts >= ? AND start_ts < ?').bind(a, b).all();
+  const o = { n: results.length, km: 0, l: 0, eur: 0, s: 0, top: 0 };
+  for (const t of results) { o.km += t.km || 0; o.l += t.fuel_used_l || 0; o.eur += (t.fuel_used_l || 0) * price(t.start_ts); o.s += t.duration_s || 0; o.top = Math.max(o.top, t.max_speed || 0); }
+  return o;
+}
 async function weeklySummary(env) {
-  const from = Date.now() - 7 * 86400e3;
-  const t = await env.DB.prepare('SELECT COUNT(*) AS n, SUM(km) AS km, SUM(fuel_used_l) AS fuel, MAX(max_speed) AS top FROM trips WHERE start_ts >= ?').bind(from).first();
-  const r = await env.DB.prepare('SELECT SUM(price_total) AS eur, COUNT(*) AS n FROM refuels WHERE ts >= ?').bind(from).first();
-  const { items } = await listMaint(env);
-  const due = items.filter(i => i.status === 'vencido' || i.status === 'pronto').length;
-  const parts = [`${fmt(t.km || 0)} km en ${t.n || 0} trayectos`];
-  if (t.km > 20 && t.fuel) parts.push(`${fmt(t.fuel / t.km * 100, 1)} l/100 km`);
-  if (r.eur) parts.push(`${fmt(r.eur, 2)} € en gasolina`);
-  if (t.top) parts.push(`punta ${t.top} km/h`);
+  const now = Date.now(), price = await priceFinder(env);
+  const t = await weekStats(env, now - 7 * 86400e3, now, price), p = await weekStats(env, now - 14 * 86400e3, now - 7 * 86400e3, price);
+  if (!t.n) return { title: 'Tu semana con el coche', body: 'Esta semana el coche no se ha movido.', url: '#viajes', tag: 'weekly' };
+  const pc = (x, y) => y > 0 ? ` (${x >= y ? '+' : '−'}${Math.abs(Math.round((x - y) / y * 100))} %)` : '';
+  const parts = [`${fmt(t.km)} km${pc(t.km, p.km)}`, `${fmt(t.eur, 2)} € de gasolina${pc(t.eur, p.eur)}`];
+  if (t.km > 20 && t.l) parts.push(`${fmt(t.l / t.km * 100, 1)} l/100` + (p.km > 20 && p.l ? ` (antes ${fmt(p.l / p.km * 100, 1)})` : ''));
+  parts.push(`${Math.floor(t.s / 3600)} h ${String(Math.round(t.s % 3600 / 60)).padStart(2, '0')} al volante en ${t.n} trayectos`);
   try {
     const { commute } = await listTrips(env, 200);
     const c = commute && commute[0];
     if (c) {
-      const { results } = await env.DB.prepare('SELECT points, duration_s FROM trips WHERE start_ts >= ?').bind(from).all();
+      const { results } = await env.DB.prepare('SELECT points, duration_s FROM trips WHERE start_ts >= ?').bind(now - 7 * 86400e3).all();
       const places = await getPlaces(env);
-      const wk = results.filter(t => { const { from: a, to: b } = tripPlaces(JSON.parse(t.points || '[]'), places); return a && b && a !== b && [a, b].sort().join(' ↔ ') === c.route; });
-      if (wk.length) parts.push(`${c.route}: ${wk.length} viajes, media ${Math.round(wk.reduce((s, t) => s + t.duration_s, 0) / wk.length / 60)} min`);
+      const wk = results.filter(x => { const { from: a, to: b } = tripPlaces(JSON.parse(x.points || '[]'), places); return a && b && a !== b && [a, b].sort().join(' ↔ ') === c.route; });
+      if (wk.length) parts.push(`${c.route}: ${wk.length} viajes, media ${Math.round(wk.reduce((s, x) => s + x.duration_s, 0) / wk.length / 60)} min`);
     }
   } catch (e) { /* sin lugares */ }
-  parts.push(due ? `${due} tarea${due > 1 ? 's' : ''} de taller pendiente${due > 1 ? 's' : ''}` : 'todo al día en el taller');
-  return { title: 'Tu semana con el ST', body: parts.join(' · '), url: '#viajes', tag: 'weekly' };
+  const { items } = await listMaint(env);
+  const due = items.filter(i => i.status === 'vencido' || i.status === 'pronto').length;
+  if (due) parts.push(`${due} tarea${due > 1 ? 's' : ''} de taller pendiente${due > 1 ? 's' : ''}`);
+  return { title: '📅 Tu semana con el coche', body: parts.join(' · '), url: '#viajes', tag: 'weekly' };
+}
+
+// Al volver a casa de una escapada: notificación con el resumen (5 min después de aparcar, una sola vez)
+async function outingPush(env) {
+  const st = await loadState(env);
+  if (st.trip) return;
+  const last = await env.DB.prepare('SELECT id, end_ts, end_lat, end_lon FROM trips ORDER BY start_ts DESC LIMIT 1').first();
+  if (!last || last.end_lat == null) return;
+  const age = Date.now() - last.end_ts;
+  if (age < 5 * 60e3 || age > 60 * 60e3) return;
+  const done = await env.DB.prepare("SELECT v FROM kv WHERE k = 'outing_pushed'").first();
+  if (done && Number(done.v) === last.id) return;
+  await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('outing_pushed', ?)").bind(String(last.id)).run();
+  const places = await getPlaces(env);
+  if (places.length && Math.min(...places.map(h => distKm(last.end_lat, last.end_lon, h.lat, h.lon))) >= FAR_KM) return; // aún no has vuelto
+  const { outings: os } = await outings(env);
+  const o = os[0];
+  if (!o || o.end_ts !== last.end_ts) return;
+  const name = (o.place || '').split(', ').pop() || 'tu escapada';
+  const h = `${Math.floor(o.drive_s / 3600)} h ${String(Math.round(o.drive_s % 3600 / 60)).padStart(2, '0')}`;
+  await sendPushAll(env, { title: '🧭 De vuelta de ' + name, url: '#viajes', tag: 'outing',
+    body: `${fmt(o.km)} km · ${h} al volante · ${fmt(o.cost_eur, 2)} € de gasolina (${fmt(o.l100, 1)} l/100)${o.max_alt != null ? ` · hasta ${fmt(o.max_alt)} m de altura` : ''}` });
 }
 
 // ---------- Gasolineras (datos oficiales del Ministerio) ----------
