@@ -1572,6 +1572,9 @@ async function tripElev(env, t) {
   if (!r.ok) { if (r.status >= 400 && r.status < 500) return { none: 1 }; throw new Error('elev ' + r.status); }
   const el = (await r.json()).elevation;
   if (!Array.isArray(el) || el.length !== pts.length) return { none: 1 };
+  // El modelo del terreno da picos en carreteras de montaña (toma la ladera, no la carretera): mediana de 5 puntos
+  const raw = el.slice();
+  for (let i = 0; i < el.length; i++) { const w = raw.slice(Math.max(0, i - 2), i + 3).sort((a, b) => a - b); el[i] = w[Math.floor(w.length / 2)]; }
   // Subida y bajada con un margen de 4 m para no sumar el ruido del modelo del terreno
   let up = 0, down = 0, ref = el[0];
   for (const e of el) { if (e - ref >= 4) { up += e - ref; ref = e; } else if (ref - e >= 4) { down += ref - e; ref = e; } }
@@ -1697,6 +1700,24 @@ async function calibrateGears(env) {
   return { ratios: GEAR_KMH_PER_1000, samples: buckets.map(b => b.length) };
 }
 
+// Tipo de vía por km recorridos: la velocidad media entre dos puntos seguidos del GPS (no la instantánea,
+// que en un semáforo o un adelantamiento engaña). Ciudad < 50 km/h, carretera 50-90, autovía > 90.
+function roadMix(t) {
+  let pts = []; try { pts = JSON.parse(t.points || '[]'); } catch (e) {}
+  const km = { city: 0, road: 0, hw: 0 };
+  for (let i = 1; i < pts.length; i++) {
+    const dt = (pts[i][3] - pts[i - 1][3]) / 3600e3;
+    if (!(dt > 0) || dt > 0.25) continue;
+    const d = distKm(pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1]) * 1.1; // las carreteras no van en línea recta
+    const v = d / dt;
+    km[v < 50 ? 'city' : v <= 90 ? 'road' : 'hw'] += d;
+  }
+  const tot = km.city + km.road + km.hw;
+  if (tot < 1) return { highway_pct: null, city_pct: null, road_pct: null };
+  const pc = x => Math.round(x / tot * 100);
+  return { highway_pct: pc(km.hw), road_pct: pc(km.road), city_pct: 100 - pc(km.hw) - pc(km.road) };
+}
+
 // Lecturas del coche durante el trayecto (una por cada dato nuevo que mandó)
 async function tripSeries(env, t) {
   const { results } = await env.DB.prepare('SELECT data FROM snapshots WHERE ts BETWEEN ? AND ? ORDER BY ts')
@@ -1714,8 +1735,7 @@ async function tripSeries(env, t) {
   }
   const moving = series.filter(p => p.spd > 0);
   const stats = series.length > 3 ? {
-    highway_pct: moving.length ? Math.round(moving.filter(p => p.spd >= 90).length / moving.length * 100) : null,
-    city_pct: moving.length ? Math.round(moving.filter(p => p.spd < 50).length / moving.length * 100) : null,
+    ...roadMix(t),
     cruise_rpm: (() => { const h = series.filter(p => p.spd >= 110 && p.spd <= 125); return h.length ? Math.round(h.reduce((a, p) => a + p.rpm, 0) / h.length) : null; })(),
     warm_min: (() => { const w = series.find(p => p.temp != null && p.temp >= OIL_WARM); return w ? Math.max(0, Math.round((w.ts - t.start_ts) / 60e3)) : null; })(),
     tyre_rise: (() => { const a = series.find(p => p.tf != null), b = [...series].reverse().find(p => p.tf != null); return a && b ? { front: r2(b.tf - a.tf), rear: r2(b.tr - a.tr), from: [a.tf, a.tr], to: [b.tf, b.tr] } : null; })(),
