@@ -779,7 +779,9 @@ function viewTrip(t) {
     ${trow('Régimen máximo', nf(t.max_rpm), 'rpm')}${st && st.cruise_rpm ? trow('Rpm a 110–125 km/h', nf(st.cruise_rpm), 'rpm') : ''}
     ${trow('Motor máximo', nf(t.max_oil), '°C')}${st && st.warm_min != null ? trow('A temperatura en', nf(st.warm_min), 'min') : ''}
     ${t.circuit || t.rpm_high_pct ? trow('Sobre 4.000 rpm', nf(t.rpm_high_pct), '%') : ''}
-    ${st && st.highway_pct != null ? trow('Autovía · ciudad', nf(st.highway_pct) + ' · ' + nf(st.city_pct), '%') : ''}
+    ${st && st.highway_pct != null ? `<div class="col" style="gap:8px;padding:10px 0;border-top:1px solid #1b1e22"><span class="k">Tipo de vía (por km)</span>
+      <div style="display:flex;height:8px;border-radius:5px;overflow:hidden;gap:2px"><div style="flex:${st.highway_pct};background:${C.blue}"></div><div style="flex:${st.road_pct ?? 0};background:${C.ok}"></div><div style="flex:${st.city_pct};background:${C.wa}"></div></div>
+      <span style="font-size:13px;color:#c9ced4"><span style="color:${C.blue}">●</span> Autovía ${nf(st.highway_pct)} % &nbsp; <span style="color:${C.ok}">●</span> Carretera ${nf(st.road_pct ?? 0)} % &nbsp; <span style="color:${C.wa}">●</span> Ciudad ${nf(st.city_pct)} %</span></div>` : ''}
     ${trow('Gasolina gastada', t.fuel_used_l != null ? nf(t.fuel_used_l, 1) : '—', 'L')}${trow('Consumo', l100 ? (t.km < 15 ? '≈' : '') + nf(l100, 1) : '—', 'l/100')}
     ${st && st.alternator_v ? trow('Batería en marcha', nf(st.alternator_v, 2), 'V') : ''}
     ${trow('Coste del trayecto', t.cost_eur != null ? nf(t.cost_eur, 2) : '—', '€', true)}
