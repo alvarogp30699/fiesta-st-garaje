@@ -918,7 +918,8 @@ function viewDatos() {
   const rows = refuels.refuels.slice(0, 10).map(r => `
     <button class="li" data-refuel="${r.ts}" style="grid-template-columns:1fr auto">
       <span class="col" style="gap:2px"><span style="font-size:15px;font-weight:600">${new Date(r.ts).toLocaleDateString('es-ES', { day: 'numeric', month: 'short' })}${r.station ? ' · ' + esc(r.station) : ''}${r.photo ? ' 📸' : ''}</span>
-      <span style="font-size:12px;color:#7d858f">${nf(r.odometer)} km${r.l100 ? ' · ' + nf(r.l100, 1) + ' l/100' : ''}</span></span>
+      <span style="font-size:12px;color:#7d858f"><span style="color:${(r.fuel || cfg.fuel) === '98' ? C.ac : '#9aa3ad'};font-weight:700">${r.fuel || cfg.fuel}</span> ·
+      ${nf(r.odometer)} km${r.l100 ? ' · ' + nf(r.l100, 1) + ' l/100' : ''}</span></span>
       <span class="col" style="gap:2px;align-items:flex-end"><span class="m" style="font-size:18px;font-weight:700">${r.litres != null ? nf(r.litres, 1) + ' L' : 'Lleno'}</span>
       <span style="font-size:12px;color:${r.price_total || r.price_l ? C.mu : C.ac}">${r.price_total ? nf(r.price_total, 2) + ' €' + (r.price_auto ? ' · estimado' : ' · ' + nf(r.price_l, 3) + ' €/L') : r.price_l ? nf(r.price_l, 3) + ' €/L' : 'Añadir precio'}</span></span>
     </button>`).join('') || '<p class="muted" style="padding:0 0 12px">Todavía no se ha detectado ningún repostaje.</p>';
@@ -1263,6 +1264,11 @@ function viewAjustes() {
   <button class="btn sec" id="cancelCfg">Volver</button>` : ''}`;
 }
 
+// Selector 95 / 98 para cada repostaje
+const fuelPick = (id, val) => `<div class="col" style="gap:6px"><span class="k">Gasolina</span><div class="row" style="gap:8px">${['95', '98'].map(f =>
+  `<label style="flex:1;display:flex;align-items:center;justify-content:center;gap:6px;padding:10px;border-radius:10px;background:#15181c;border:1px solid ${val === f ? C.ac : '#2a2f36'}"><input type="radio" name="${id}" value="${f}" ${val === f ? 'checked' : ''} style="accent-color:${C.ac}" onchange="this.closest('.row').querySelectorAll('label').forEach(l => l.style.borderColor = l.contains(this) ? '${C.ac}' : '#2a2f36')"> ${f}</label>`).join('')}</div></div>`;
+const fuelVal = id => { const e = document.querySelector(`input[name="${id}"]:checked`); return e ? e.value : null; };
+
 function sheetHtml() {
   if (!sheet) return '';
   if (sheet.type === 'refuel') {
@@ -1275,7 +1281,8 @@ function sheetHtml() {
       <p class="muted">Pon los litros reales del surtidor: si llenaste el depósito, con ellos se corrige el cálculo de consumo de los trayectos.</p>
       ${r.price_auto ? '<p class="muted">Precio calculado con la gasolinera más cercana. Corrígelo con el del tique si quieres.</p>' : ''}
       <label for="sPrice">Precio total (€)<input id="sPrice" inputmode="decimal" value="${r.price_total != null ? nf(r.price_total, 2) : ''}" placeholder="52,30"></label>
-      <label for="sStation">Gasolinera<input id="sStation" value="${esc(r.station || '')}" placeholder="Repsol Salou"></label>
+      <label for="sStation">Gasolinera<input id="sStation" value="${esc(r.station || '')}" placeholder="Repsol Centro"></label>
+      ${fuelPick('sFuel', r.fuel || cfg.fuel)}
       <div class="btns"><button class="btn sec" type="button" data-close>Cancelar</button><button class="btn" type="submit">Guardar</button></div>
     </form>`;
   }
@@ -1292,6 +1299,7 @@ function sheetHtml() {
         <label for="pLitres">Litros<input id="pLitres" inputmode="decimal" value="${v.litres != null ? nf(v.litres, 2) : ''}" placeholder="41,00"></label>
         <label for="pPl">€/L<input id="pPl" inputmode="decimal" value="${v.price_l != null ? nf(v.price_l, 3) : ''}" placeholder="1,419"></label>
       </div>
+      ${fuelPick('pFuel', (target && target.fuel) || cfg.fuel)}
       <p class="muted">${target ? 'Se guarda en el repostaje del ' + new Date(target.ts).toLocaleDateString('es-ES', { day: 'numeric', month: 'long' }) + '.' : 'Se guarda en el repostaje de hoy. Si el coche aún no lo ha detectado, lo apunto en cuanto arranques.'}</p>`}
       <div class="btns"><button class="btn sec" type="button" data-close>Cancelar</button><button class="btn" type="submit" ${sheet.reading ? 'disabled' : ''}>Guardar</button></div>
     </form>`;
@@ -1745,12 +1753,12 @@ function bindSheet() {
         parking = await api('/api/parking', { method: 'POST', body: JSON.stringify({ note: $('#pNote').value.trim() }) });
         sheet = null; flash('Nota guardada');
       } else if (sheet.type === 'pump') {
-        const r = await api('/api/pump/save', { method: 'POST', body: JSON.stringify({ ts: sheet.ts, total: num($('#pTotal').value), litres: num($('#pLitres').value), price_l: num($('#pPl').value), image: sheet.img }) });
+        const r = await api('/api/pump/save', { method: 'POST', body: JSON.stringify({ ts: sheet.ts, total: num($('#pTotal').value), litres: num($('#pLitres').value), price_l: num($('#pPl').value), fuel: fuelVal('pFuel'), image: sheet.img }) });
         refuels = await api('/api/refuels'); loaded.datos = Date.now();
         sheet = null; flash(r.pending ? 'Apuntado: lo pongo en el repostaje cuando el coche lo detecte' : 'Repostaje guardado con la foto');
       } else if (sheet.type === 'refuel') {
         const price = $('#sPrice').value.trim();
-        await api('/api/refuels/' + sheet.item.ts, { method: 'POST', body: JSON.stringify({ price_total: price ? num(price) : null, station: $('#sStation').value.trim(), litres: $('#sLitres').value.trim() || null }) });
+        await api('/api/refuels/' + sheet.item.ts, { method: 'POST', body: JSON.stringify({ price_total: price ? num(price) : null, station: $('#sStation').value.trim(), litres: $('#sLitres').value.trim() || null, fuel: fuelVal('sFuel') }) });
         refuels = await api('/api/refuels'); loaded.datos = Date.now();
         sheet = null; flash('Repostaje guardado');
       } else {
