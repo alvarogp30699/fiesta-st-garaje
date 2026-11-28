@@ -1015,6 +1015,7 @@ function viewDatos() {
     ${rows}
     ${refuels.extra98_year > 0 ? `<p class="muted" style="margin:4px 0 12px">La 98 este año: <b style="color:var(--tx)">${nf(refuels.l98_year, 0)} L</b>, unos <b style="color:${C.ac}">${nf(refuels.extra98_year, 2)} €</b> más que si hubieras puesto 95 (ahora en tu zona la 98 va ${nf(refuels.spread98 * 100, 0)} cts/L más cara).</p>` : ''}
   </div>
+  ${splitCard(refuels.split)}
   ${favCard}
   <div class="pn" style="padding:4px 16px">
     <div class="row" style="padding:12px 0"><span class="k">Gasolina ${cfg.fuel} cerca del coche</span>${fuel && fuel.date ? `<span style="font-size:11px;color:#7d858f">Ministerio · ${esc(String(fuel.date).slice(0, 16))}</span>` : ''}</div>
@@ -1024,6 +1025,23 @@ function viewDatos() {
 }
 
 // Autonomía: la del ordenador del coche frente a la que sale con tu consumo real
+// En qué se va la gasolina: cortos, ciudad y carretera (últimos 60 días)
+function splitCard(sp) {
+  if (!sp || !sp.length) return '';
+  const tot = sp.reduce((a, c) => a + c.eur_month, 0) || 1, col = { cortos: C.bad, ciudad: C.wa, carretera: C.ok };
+  const road = sp.find(c => c.k === 'carretera'), short = sp.find(c => c.k === 'cortos');
+  const tip = road && short && road.l100 && short.l100 && short.l100 > road.l100 * 1.3
+    ? `Los trayectos cortos te salen a ${nf(short.l100, 1)} l/100, ${nf(short.l100 / road.l100, 1).replace(',0', '')} veces lo de carretera: con el motor frío gasta mucho más. Juntar recados en un solo viaje ahorra.` : '';
+  return `<div class="pn pad col" style="gap:12px">
+    <div class="row"><span class="k">En qué se va la gasolina</span><span class="m" style="font-size:16px;font-weight:700">≈${nf(tot, 0)} €/mes</span></div>
+    <div style="display:flex;height:10px;border-radius:6px;overflow:hidden;gap:2px">${sp.map(c => `<div style="flex:${c.eur_month};background:${col[c.k]}"></div>`).join('')}</div>
+    ${sp.map(c => `<div class="row" style="align-items:baseline"><span class="col" style="gap:2px"><span style="font-size:14px;font-weight:600"><span style="color:${col[c.k]}">●</span> ${esc(c.label)}</span>
+      <span style="font-size:12px;color:#7d858f">${c.n} trayectos · ${nf(c.km)} km · ${c.l100 != null ? nf(c.l100, 1) + ' l/100' : '—'} · ${c.eur_km != null ? nf(c.eur_km, 1) + ' cts/km' : ''}</span></span>
+      <span class="m" style="font-size:16px;font-weight:700">${nf(c.eur_month, 0)} €<span style="font-size:11px;color:#7d858f;font-weight:500">/mes</span></span></div>`).join('')}
+    ${tip ? `<p class="muted" style="margin:0">${tip}</p>` : ''}
+    <span class="muted" style="font-size:11px">Últimos 60 días, sin días de circuito, pasado a lo que sale al mes.</span></div>`;
+}
+
 function rangeBox(tk) {
   if (!tk || tk.car_range_km == null || tk.range_km == null) return '';
   const diff = tk.car_range_km - tk.range_km;

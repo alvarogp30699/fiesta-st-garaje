@@ -1,0 +1,36 @@
+# Mantiene tu servidor al día: cada noche se baja la última versión de la app.
+# Si hay cambios, los guarda en tu repositorio y Cloudflare los publica solo.
+# Tus datos no se tocan: están en tu cuenta de Cloudflare, no aquí.
+name: Actualizar servidor
+
+on:
+  schedule:
+    - cron: '17 3 * * *'   # cada día a las 4:17 (hora de España)
+  workflow_dispatch:        # botón "Run workflow" para actualizar al momento
+
+permissions:
+  contents: write
+
+jobs:
+  actualizar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bajar la última versión
+        run: |
+          set -e
+          base=https://raw.githubusercontent.com/garaje-coche-app/app/main/plantilla
+          curl -fsSL "$base/worker.js" -o worker.js.nuevo
+          # Solo se acepta si es un servidor de verdad (no una página de error)
+          grep -q "export default" worker.js.nuevo
+          mv worker.js.nuevo worker.js
+          mkdir -p herramientas
+          curl -fsSL "$base/herramientas/conectar_ford.py" -o herramientas/conectar_ford.py || true
+          curl -fsSL "$base/herramientas/LEEME.md" -o herramientas/LEEME.md || true
+      - name: Guardar si hay cambios
+        run: |
+          if git diff --quiet; then echo "Ya estaba al día"; exit 0; fi
+          git config user.name "actualizador"
+          git config user.email "actions@users.noreply.github.com"
+          git commit -am "Actualización automática del servidor"
+          git push
