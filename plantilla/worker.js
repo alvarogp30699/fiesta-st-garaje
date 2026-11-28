@@ -731,7 +731,7 @@ async function ingest(env, car, st) {
       if (near) {
         const price = near['p' + type];
         const total = round(price * nr.litres, 2);
-        stmts.push(env.DB.prepare('UPDATE refuels SET price_total = ?, station = ?, price_auto = 1 WHERE ts = ? AND price_total IS NULL').bind(total, near.name, nr.ts));
+        stmts.push(env.DB.prepare('UPDATE refuels SET price_total = ?, station = ?, price_auto = 1, fuel = COALESCE(fuel, ?) WHERE ts = ? AND price_total IS NULL').bind(total, near.name, String(type), nr.ts));
         const n = notes.find(x => x.tag === 'refuel');
         if (n) n.body = `${near.name}: unos ${fmt(nr.litres, 1)} L a ${fmt(price, 3)} €/L ≈ ${fmt(total, 2)} €. Toca para corregirlo.`;
       }
@@ -871,6 +871,7 @@ async function prepare(env) {
   try { await db.prepare('ALTER TABLE trips ADD COLUMN circuit TEXT').run(); } catch (e) { /* ya existe */ }
   try { await db.prepare('ALTER TABLE refuels ADD COLUMN price_l REAL').run(); } catch (e) { /* ya existe */ }
   try { await db.prepare('ALTER TABLE refuels ADD COLUMN photo INTEGER').run(); } catch (e) { /* ya existe */ }
+  try { await db.prepare('ALTER TABLE refuels ADD COLUMN fuel TEXT').run(); } catch (e) { /* ya existe */ }
   try { await db.prepare('ALTER TABLE trips ADD COLUMN path TEXT').run(); } catch (e) { /* ya existe */ }
   await db.prepare('CREATE TABLE IF NOT EXISTS geo (k TEXT PRIMARY KEY, name TEXT, at INTEGER)').run();
   const mc = await db.prepare('SELECT COUNT(*) AS n FROM maintenance').first();
@@ -1033,6 +1034,7 @@ async function updateRefuel(env, ts, body) {
     const pl = Number(String(body.price_l).replace(',', '.'));
     if (pl > 0.5 && pl < 4) await env.DB.prepare('UPDATE refuels SET price_l = ? WHERE ts = ?').bind(pl, ts).run();
   }
+  if (body.fuel === '95' || body.fuel === '98') await env.DB.prepare('UPDATE refuels SET fuel = ? WHERE ts = ?').bind(body.fuel, ts).run();
   const r = await env.DB.prepare('UPDATE refuels SET price_total = ?, station = ?, price_auto = 0 WHERE ts = ?').bind(price, station, ts).run();
   if (!r.meta.changes) throw httpError('Repostaje no encontrado', 404);
   return { ok: true };
@@ -1083,13 +1085,14 @@ async function applyPump(env, ts, v) {
     if (ph) { await env.BACKUPS.put('foto-' + ts, ph, { expirationTtl: 400 * 86400 }); await env.BACKUPS.delete(v.photoKey); }
   }
   const hasPhoto = !!(v.photo || v.photoKey);
-  await updateRefuel(env, ts, { litres: v.litres, price_total: v.total, price_l: v.price_l, station: v.station || await stationAt(env, ts) });
+  const cur = await env.DB.prepare('SELECT station FROM refuels WHERE ts = ?').bind(ts).first();
+  await updateRefuel(env, ts, { litres: v.litres, price_total: v.total, price_l: v.price_l, fuel: v.fuel, station: v.station || await stationAt(env, ts) || (cur && cur.station) });
   if (hasPhoto) await env.DB.prepare('UPDATE refuels SET photo = 1 WHERE ts = ?').bind(ts).run();
 }
 
 // Guarda lo leído: en el repostaje indicado, en el último si es de hace menos de 12 h, o pendiente hasta que el coche lo detecte
 async function savePump(env, body) {
-  const v = { litres: Number(body.litres), total: Number(body.total), price_l: Number(body.price_l), station: body.station || null };
+  const v = { litres: Number(body.litres), total: Number(body.total), price_l: Number(body.price_l), station: body.station || null, fuel: body.fuel === '98' || body.fuel === '95' ? body.fuel : null };
   if (!(v.litres > 1 && v.litres <= TANK_L + 2) || !(v.total > 0 && v.total < 300) || !(v.price_l > 0.5 && v.price_l < 4)) throw httpError('Revisa los números', 400);
   const photo = /^data:image\/jpeg;base64,/.test(String(body.image || '')) && body.image.length < 4e6 ? body.image : null;
   let ts = Number(body.ts) || null;
