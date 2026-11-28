@@ -178,6 +178,13 @@ export default {
     await parkingTimer(env);
     await daily(env, event.scheduledTime);
     try { await geoBackfill(env); } catch (e) { console.error('geo', e); }
+    try { // una sola vez: repartir los litros reales en los depósitos ya cerrados
+      if (!(await env.DB.prepare("SELECT 1 FROM kv WHERE k = 'recon_v1'").first())) {
+        const { results } = await env.DB.prepare('SELECT ts FROM refuels WHERE fuel_after >= 97 ORDER BY ts').all();
+        for (const x of results) await reconcileTank(env, x.ts);
+        await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('recon_v1', '1')").run();
+      }
+    } catch (e) { console.error('recon', e); }
     try { await pathBackfill(env); } catch (e) { console.error('ruta', e); }
     try { await priceHistBackfill(env); } catch (e) { console.error('histórico precios', e); }
     try { await weeklyBackup(env, event.scheduledTime); } catch (e) { console.error('copia', e); }
@@ -1017,6 +1024,7 @@ async function updateRefuel(env, ts, body) {
     if (!(l > 1 && l <= TANK_L + 2)) throw httpError('Los litros no son válidos', 400);
     await env.DB.prepare('UPDATE refuels SET litres = ? WHERE ts = ?').bind(l, ts).run();
     await calibrateFuel(env, ts, l);
+    try { await reconcileTank(env, ts); } catch (e) { console.error('reconcile', e); }
   }
   const price = body.price_total === null || body.price_total === '' ? null : Number(body.price_total);
   if (price !== null && !(price > 0 && price < 1000)) throw httpError('El precio no es válido', 400);
@@ -1075,7 +1083,7 @@ async function applyPump(env, ts, v) {
     if (ph) { await env.BACKUPS.put('foto-' + ts, ph, { expirationTtl: 400 * 86400 }); await env.BACKUPS.delete(v.photoKey); }
   }
   const hasPhoto = !!(v.photo || v.photoKey);
-  await updateRefuel(env, ts, { litres: v.litres, price_total: v.total, price_l: v.price_l, station: v.station || await favName(env) });
+  await updateRefuel(env, ts, { litres: v.litres, price_total: v.total, price_l: v.price_l, station: v.station || await stationAt(env, ts) });
   if (hasPhoto) await env.DB.prepare('UPDATE refuels SET photo = 1 WHERE ts = ?').bind(ts).run();
 }
 
@@ -1095,6 +1103,38 @@ async function savePump(env, body) {
   if (photo && env.BACKUPS) { photoKey = 'foto-pend-' + now; await env.BACKUPS.put(photoKey, photo, { expirationTtl: 3 * 86400 }); }
   await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('pending_pump', ?)").bind(JSON.stringify({ ...v, ts: now, photoKey })).run();
   return { ok: true, pending: true };
+}
+
+// Nombre de la gasolinera según dónde estaba el coche al repostar (la favorita solo si estabas en ella)
+async function stationAt(env, ts) {
+  const { results } = await env.DB.prepare('SELECT data FROM snapshots WHERE ts BETWEEN ? AND ? ORDER BY ABS(ts - ?) LIMIT 6').bind(ts - 1800e3, ts + 1800e3, ts).all();
+  let loc = null;
+  for (const r of results) { try { const d = JSON.parse(r.data); if (d.location && d.location.lat != null) { loc = d.location; break; } } catch (e) {} }
+  if (!loc) return favName(env);
+  try {
+    const fr = await env.DB.prepare("SELECT v FROM kv WHERE k = 'fav_station'").first();
+    const f = fr ? JSON.parse(fr.v) : null;
+    if (f && f.lat != null && distKm(loc.lat, loc.lon, f.lat, f.lon) < 0.4) return favName(env);
+  } catch (e) {}
+  return (await geoName(env, loc.lat, loc.lon).catch(() => null)) || favName(env);
+}
+
+// Al cerrar un depósito lleno-a-lleno se reparten los litros REALES entre sus trayectos.
+// El aforador da saltos (cuestas, tramo de arriba no lineal), así que su lectura solo sirve de peso,
+// acotada entre el 60 % y el 160 % del consumo medio del depósito. Repetirlo da el mismo resultado.
+async function reconcileTank(env, ts) {
+  const r = await env.DB.prepare('SELECT * FROM refuels WHERE ts = ?').bind(ts).first();
+  if (!r || !(r.fuel_after >= 97) || !(r.litres > 1)) return null;
+  const p = await env.DB.prepare('SELECT * FROM refuels WHERE ts < ? AND fuel_after >= 97 ORDER BY ts DESC LIMIT 1').bind(ts).first();
+  if (!p || !(r.odometer > p.odometer)) return null;
+  const { results: tr } = await env.DB.prepare('SELECT id, km, fuel_used_l FROM trips WHERE start_odo >= ? AND end_odo <= ? AND km > 0').bind(p.odometer, r.odometer).all();
+  const kmSum = tr.reduce((a, t) => a + t.km, 0);
+  if (!tr.length || kmSum < (r.odometer - p.odometer) * 0.7) return null; // faltan trayectos: mejor no tocar
+  const avg = r.litres / kmSum * 100;
+  const w = tr.map(t => { const g = t.fuel_used_l > 0 ? t.fuel_used_l / t.km * 100 : avg; return t.km * Math.min(avg * 1.6, Math.max(avg * 0.6, g)); });
+  const ws = w.reduce((a, b) => a + b, 0);
+  await env.DB.batch(tr.map((t, i) => env.DB.prepare('UPDATE trips SET fuel_used_l = ? WHERE id = ?').bind(round(r.litres * w[i] / ws, 2), t.id)));
+  return { trips: tr.length, l100: round(avg, 2) };
 }
 
 async function favName(env) {
