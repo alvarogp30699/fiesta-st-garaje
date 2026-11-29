@@ -181,6 +181,7 @@ export default {
     await daily(env, event.scheduledTime);
     try { await weeklyPush(env, event.scheduledTime); } catch (e) { console.error('semanal', e); }
     try { await outingPush(env); } catch (e) { console.error('escapada', e); }
+    try { await coldPressureAlert(env, event.scheduledTime); } catch (e) { console.error('presiones frío', e); }
     try { await geoBackfill(env); } catch (e) { console.error('geo', e); }
     try { await elevBackfill(env); } catch (e) { console.error('elev', e); }
     try { // una sola vez: repartir los litros reales en los depósitos ya cerrados
@@ -1920,7 +1921,10 @@ async function listExpenses(env, year) {
   const total = round(Object.values(byCat).reduce((a, v) => a + v, 0), 2);
   const o1 = await env.DB.prepare('SELECT MIN(odometer) AS a, MAX(odometer) AS b FROM snapshots WHERE ts >= ? AND ts < ? AND odometer IS NOT NULL').bind(from, to).first();
   const km = o1 && o1.a != null ? Math.round(o1.b - o1.a) : 0;
-  return { year: y, cats: EXPENSE_CATS, items, refuels: rf, by_cat: byCat, total, km, eur_km: km > 50 ? round(total / km, 3) : null };
+  const now = new Date(), months = y === now.getFullYear() ? now.getMonth() + now.getDate() / 31 : 12;
+  return { year: y, cats: EXPENSE_CATS, items, refuels: rf, by_cat: byCat, total, km, eur_km: km > 50 ? round(total / km, 3) : null,
+    eur_month: months >= 0.5 ? round(total / months, 2) : null,
+    fuel_km: km > 50 && fuel ? round(fuel / km, 3) : null, other_km: km > 50 ? round((total - fuel) / km, 3) : null };
 }
 
 // ---------- Salud de la conexión con Ford ----------
@@ -2152,8 +2156,36 @@ function commuteStats(rows, places, price) {
     avg_min: Math.round(ts.reduce((a, t) => a + t.duration_s, 0) / ts.length / 60),
     best_min: Math.round(Math.min(...ts.map(t => t.duration_s)) / 60),
     avg_km: round(ts.reduce((a, t) => a + t.km, 0) / ts.length, 1),
-    avg_cost: (() => { const c = ts.filter(t => t.fuel_used_l != null && t.km >= 3); return c.length ? round(c.reduce((a, t) => a + t.fuel_used_l * price(t.start_ts), 0) / c.length, 2) : null; })()
+    avg_cost: (() => { const c = ts.filter(t => t.fuel_used_l != null && t.km >= 3); return c.length ? round(c.reduce((a, t) => a + t.fuel_used_l * price(t.start_ts), 0) / c.length, 2) : null; })(),
+    ...jamStats(ts)
   })).sort((a, b) => b.count - a.count);
+}
+
+// Atascos: minutos parado o a menos de 10 km/h (entre dos puntos seguidos del GPS) y a qué hora sales para tardar menos
+function jamStats(ts) {
+  let stopS = 0, n = 0;
+  const slots = {};
+  for (const t of ts) {
+    let pts = []; try { pts = JSON.parse(t.points || '[]'); } catch (e) {}
+    if (pts.length > 2) {
+      let s = 0;
+      for (let i = 1; i < pts.length; i++) {
+        const dt = (pts[i][3] - pts[i - 1][3]) / 1000;
+        if (!(dt > 0) || dt > 900) continue;
+        const v = distKm(pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1]) * 1.1 / (dt / 3600);
+        if (v < 10) s += dt;
+      }
+      // el primer y el último tramo suelen ser salir del aparcamiento: no cuentan como atasco
+      stopS += Math.max(0, s - 60); n++;
+    }
+    const d = new Date(t.start_ts + 3600e3), min = d.getUTCHours() * 60 + d.getUTCMinutes();
+    const k = Math.floor(min / 30) * 30;
+    (slots[k] = slots[k] || []).push(t.duration_s);
+  }
+  const lab = k => `${String(Math.floor(k / 60)).padStart(2, '0')}:${String(k % 60).padStart(2, '0')}`;
+  const sl = Object.entries(slots).filter(([, v]) => v.length >= 2).map(([k, v]) => ({ at: lab(+k), min: Math.round(v.reduce((a, b) => a + b, 0) / v.length / 60), n: v.length }))
+    .sort((a, b) => a.min - b.min);
+  return { stop_min: n ? round(stopS / n / 60, 1) : null, slots: sl.length >= 2 ? sl : null };
 }
 
 // ---------- Frenos: el circuito desgasta más ----------
@@ -2499,6 +2531,40 @@ async function tripRecords(env) {
   ]);
   if (eff) eff.l100 = round(eff.l100, 1);
   return { top_speed: top, best_eff: eff, longest, top_rpm: rpm };
+}
+
+// Presiones y frío: a las 20:00 mira la mínima de esta noche donde está aparcado y calcula cómo marcarán
+// las ruedas por la mañana (la presión baja ~0,1 bar cada 8-10 °C). Avisa solo si quedarán por debajo de las tuyas.
+async function coldPressureAlert(env, when) {
+  const local = new Date(when + 3600e3);
+  if (local.getUTCHours() !== 20) return;
+  const day = local.toISOString().slice(0, 10);
+  const sent = await env.DB.prepare("SELECT v FROM kv WHERE k = 'coldpress_sent'").first();
+  if (sent && sent.v === day) return;
+  await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('coldpress_sent', ?)").bind(day).run();
+  const prefs = await getTyrePrefs(env);
+  if (!prefs.front || !prefs.rear) return;
+  const ct = await env.DB.prepare("SELECT v FROM kv WHERE k = 'cold_tyres'").first();
+  const ref = ct ? JSON.parse(ct.v).filter(h => Date.now() - h.ts < 5 * 86400e3).pop() : null;
+  if (!ref) return;
+  const st = await loadState(env);
+  const loc = st.parked || (await getLive(env).catch(() => null))?.location;
+  if (!loc || loc.lat == null) return;
+  const r = await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${loc.lat.toFixed(3)}&longitude=${loc.lon.toFixed(3)}&hourly=temperature_2m&past_days=5&forecast_days=2&timezone=UTC`, { headers: UA });
+  if (!r.ok) return;
+  const h = (await r.json()).hourly;
+  const at = ts => { const k = new Date(ts).toISOString().slice(0, 13) + ':00'; const i = h.time.indexOf(k); return i >= 0 ? h.temperature_2m[i] : null; };
+  const tRef = at(ref.ts);
+  const now = Date.now(), night = h.time.map((t, i) => [Date.parse(t + 'Z'), h.temperature_2m[i]]).filter(([t]) => t > now && t < now + 13 * 3600e3);
+  if (tRef == null || !night.length) return;
+  const tMin = Math.min(...night.map(x => x[1]));
+  const k = (tMin + 273.15) / (tRef + 273.15), adj = p => p != null ? round((p + 1.013) * k - 1.013, 2) : null;
+  const f = [adj(ref.fl), adj(ref.fr)].filter(x => x != null), b = [adj(ref.rl), adj(ref.rr)].filter(x => x != null);
+  if (!f.length || !b.length) return;
+  const pf = Math.min(...f), pb = Math.min(...b);
+  if (pf >= prefs.front - 0.08 && pb >= prefs.rear - 0.08) return;
+  await sendPushAll(env, { title: '🥶 Frío esta noche', url: '#taller', tag: 'coldpress',
+    body: `Bajará a ${fmt(tMin, 0)} °C. Mañana a primera hora las ruedas marcarán unos ${fmt(pf, 2)} delante y ${fmt(pb, 2)} detrás, por debajo de tus ${fmt(prefs.front, 2)} / ${fmt(prefs.rear, 2)}. Es por el frío: cuando se calienten volverán a lo normal. Si quieres llevarlas justas en frío, infla ${fmt(Math.max(prefs.front - pf, prefs.rear - pb), 1)} bar.` });
 }
 
 // Resumen semanal: domingo a las 21:00 (hora de España), comparado con la semana anterior
