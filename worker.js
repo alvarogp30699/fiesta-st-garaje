@@ -2037,9 +2037,10 @@ async function outings(env, id) {
     let maxAlt = null, up = 0;
     for (const t of g.trips) { try { const e = t.elev ? JSON.parse(t.elev) : null; if (e && !e.none) { maxAlt = Math.max(maxAlt ?? -1e9, e.max); up += e.up; } } catch (e) {} }
     const place = g.farPt ? await geoName(env, g.farPt[0], g.farPt[1]).catch(() => null) : null;
+    const town = g.farPt ? await geoTown(env, g.farPt[0], g.farPt[1]) : null;
     const o = { id: first.id, start_ts: first.start_ts, end_ts: last.end_ts, trips: g.trips.length, km: round(km, 0),
       drive_s: g.trips.reduce((a, t) => a + (t.duration_s || 0), 0), fuel_l: round(fuel, 1), cost_eur: round(cost, 2),
-      l100: km ? round(fuel / km * 100, 1) : null, far_km: Math.round(g.far), place, max_alt: maxAlt, up: maxAlt != null ? up : null,
+      l100: km ? round(fuel / km * 100, 1) : null, far_km: Math.round(g.far), place, town, max_alt: maxAlt, up: maxAlt != null ? up : null,
       top_speed: Math.max(...g.trips.map(t => t.max_speed || 0)) || null };
     if (id && o.id === id) {
       o.list = g.trips.map(t => ({ id: t.id, start_ts: t.start_ts, end_ts: t.end_ts, km: t.km, track: t.track, circuit: t.circuit,
@@ -2068,6 +2069,22 @@ function placeAt(lat, lon, places) {
 const geoKey = (lat, lon) => lat.toFixed(4) + ',' + lon.toFixed(4); // ~10 m
 const UA = { 'user-agent': 'fiesta-st-garaje/1.0 (app personal)', 'accept-language': 'es' };
 const POI_SKIP = /^(parking|parking_entrance|parking_space|bench|waste_basket|waste_disposal|recycling|vending_machine|post_box|bicycle_parking|toilets|telephone|atm|shelter|drinking_water|charging_station|motorcycle_parking|fountain|clock|bicycle_rental|letter_box|grit_bin|hunting_stand|loading_dock)$/;
+
+// Pueblo o ciudad (sin calle) para dar nombre a una escapada; fuera de España se añade el país
+async function geoTown(env, lat, lon) {
+  const k = 't:' + geoKey(lat, lon);
+  const c = await env.DB.prepare('SELECT name FROM geo WHERE k = ?').bind(k).first();
+  if (c) return c.name;
+  try {
+    const r = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=10&addressdetails=1&accept-language=es&lat=${lat}&lon=${lon}`, { headers: UA });
+    if (!r.ok) return null;
+    const a = (await r.json()).address || {};
+    let n = a.city || a.town || a.village || a.municipality || a.county || null;
+    if (n && a.country_code && a.country_code !== 'es' && a.country) n += ', ' + a.country;
+    if (n) await env.DB.prepare('INSERT OR REPLACE INTO geo VALUES (?, ?, ?)').bind(k, n, Date.now()).run();
+    return n;
+  } catch (e) { return null; }
+}
 
 async function geoName(env, lat, lon) {
   if (lat == null || lon == null) return null;
@@ -2624,7 +2641,7 @@ async function outingPush(env) {
   const { outings: os } = await outings(env);
   const o = os[0];
   if (!o || o.end_ts !== last.end_ts) return;
-  const name = (o.place || '').split(', ').pop() || 'tu escapada';
+  const name = o.town || (o.place || '').split(', ').pop() || 'tu escapada';
   const h = `${Math.floor(o.drive_s / 3600)} h ${String(Math.round(o.drive_s % 3600 / 60)).padStart(2, '0')}`;
   await sendPushAll(env, { title: '🧭 De vuelta de ' + name, url: '#viajes', tag: 'outing',
     body: `${fmt(o.km)} km · ${h} al volante · ${fmt(o.cost_eur, 2)} € de gasolina (${fmt(o.l100, 1)} l/100)${o.max_alt != null ? ` · hasta ${fmt(o.max_alt)} m de altura` : ''}` });

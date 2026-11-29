@@ -675,7 +675,7 @@ function viewViajes() {
         <div class="col" style="gap:2px"><span class="k">Rpm máx.</span><span class="m" style="font-size:20px;font-weight:700">${nf(ci.top_rpm)}</span></div>
         <div class="col" style="gap:2px"><span class="k">En pista</span><span class="m" style="font-size:20px;font-weight:700">${nf(ci.km)} km</span></div>
       </div></div>`).join('');
-  if (commute && commute.length) html += commute.slice(0, 2).map(c => `<div class="pn pad col" style="gap:10px">
+  if (commute && commute.length) html += `<div class="k" style="padding:6px 2px 0">Trayectos de siempre</div>` + commute.slice(0, 2).map(c => `<div class="pn pad col" style="gap:10px">
     <div class="row"><span class="k">${esc(c.route)}</span><span style="font-size:12px;color:#7d858f">${c.count} trayecto${c.count > 1 ? 's' : ''}</span></div>
     <div class="g3" style="gap:8px">
       <div class="col" style="gap:2px"><span class="k">Media</span><span class="m" style="font-size:20px;font-weight:700">${nf(c.avg_min)} <span style="font-size:12px;color:#7d858f">min</span></span></div>
@@ -726,7 +726,7 @@ function viewViajes() {
   return html;
 }
 
-const outTitle = o => { const p = (o.place || '').split(', '); return p.length > 1 ? p[p.length - 1] : (o.place || 'Escapada'); };
+const outTitle = o => o.town || (o.place || '').split(', ').pop() || 'Escapada';
 const outDays = o => { const a = new Date(o.start_ts), b = new Date(o.end_ts), f = d => d.toLocaleDateString('es-ES', { day: 'numeric', month: 'short' });
   return a.toDateString() === b.toDateString() ? f(a) : f(a) + ' – ' + f(b); };
 function viewOuting(o) {
