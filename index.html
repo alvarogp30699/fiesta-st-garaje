@@ -635,7 +635,7 @@ function viewViajes() {
   if (!trips.length) return '<div class="pn pad"><p class="muted">Todavía no hay trayectos. Aparecerán cuando muevas el coche.</p></div>';
   const wk = trips.filter(t => t.start_ts >= Date.now() - 7 * 86400e3);
   const km = wk.reduce((s, t) => s + t.km, 0), secs = wk.reduce((s, t) => s + t.duration_s, 0), top = Math.max(0, ...wk.map(t => t.max_speed));
-  const rec = (label, t, val, unit) => t ? `<button class="pn col" data-trip="${t.id}" style="padding:12px 14px;gap:4px;text-align:left"><span class="k">${label}</span><span class="m" style="font-size:24px;font-weight:700;color:${C.ac}">${val} <span style="font-size:12px;color:#7d858f;font-weight:500">${unit}</span></span><span style="font-size:11px;color:#7d858f">${esc(dayLabel(t.start_ts))} · #${pad2(t.id)}</span></button>` : '';
+  const rec = (label, t, val, unit) => t ? `<button class="pn col" data-trip="${t.id}" style="padding:12px 14px;gap:4px;text-align:left"><span class="k">${label}</span><span class="m" style="font-size:24px;font-weight:700;color:${C.ac}">${val} <span style="font-size:12px;color:#7d858f;font-weight:500">${unit}</span></span><span style="font-size:11px;color:#7d858f">${esc(dayLabel(t.start_ts))} · #${pad2(t.n || t.id)}</span></button>` : '';
   // Resumen con selector Semana / Mes
   const ms = monthSum, pv = (ms && ms.prev) || {};
   const dd = (x, y, inv) => x == null || !y ? '' : (() => { const q = Math.round((x - y) / y * 100); const good = inv ? q < 0 : q > 0; return ` <span style="font-size:11px;color:${q === 0 ? C.mu : good ? C.ok : C.wa}">${q > 0 ? '+' : ''}${q} %</span>`; })();
@@ -715,7 +715,7 @@ function viewViajes() {
     const d = dayLabel(t.start_ts);
     if (d !== day) { flush(); day = d; group = ''; }
     group += `<button class="li" data-trip="${t.id}" style="grid-template-columns:34px 1fr 92px">
-      <span class="m" style="font-size:13px;color:#7d858f;font-weight:600">#${pad2(t.id)}</span>
+      <span class="m" style="font-size:13px;color:#7d858f;font-weight:600">#${pad2(t.n || t.id)}</span>
       <span class="col" style="gap:2px"><span class="m" style="font-size:16px;font-weight:600">${t.from || t.to ? `${esc(t.from || '…')} → ${esc(t.to || '…')} <span style="font-size:12px;color:#7d858f;font-weight:500">${hm(t.start_ts)}</span>` : `${hm(t.start_ts)} → ${hm(t.end_ts)}`}${t.track ? ` <span class="tag" style="color:${C.ac};border-color:#4a4210;font-size:10px">${t.circuit ? '🏁 ' + esc(t.circuit.replace('Circuito de ', '')) : 'Circuito'}</span>` : ''}</span><span style="font-size:12px;color:#7d858f">Media ${nf(t.avg_speed)}${t.max_speed != null ? ' · máx. ' + nf(t.max_speed) : ''}${t.cost_eur != null ? ' · ' + nf(t.cost_eur, 2) + ' €' : ''}</span></span>
       <span class="col" style="gap:4px;align-items:flex-end"><span class="m" style="font-size:18px;font-weight:700">${nf(t.km, 1)} km</span>${spark(t.spark)}</span>
     </button>`;
@@ -909,7 +909,7 @@ async function shareTripImage(t) {
       const fs = Math.min(fit(l1, 58, 30), fit(l2, 58, 30));
       g.font = `700 ${fs}px "Chakra Petch", monospace`; g.fillText(l1, 60, 158); g.fillText(l2, 60, 158 + fs + 6);
     }
-  } else { g.font = '700 66px "Chakra Petch", monospace'; g.fillText(`TRAYECTO #${t.id}`, 60, 186); }
+  } else { g.font = '700 66px "Chakra Petch", monospace'; g.fillText(`TRAYECTO #${t.n || t.id}`, 60, 186); }
   g.fillStyle = '#7d858f'; g.font = '500 30px "Inter Tight", sans-serif';
   g.fillText(t.list ? `${outDays(t)} · ${t.trips} trayecto${t.trips > 1 ? 's' : ''}` : new Date(t.start_ts).toLocaleDateString('es-ES', { weekday: 'long', day: 'numeric', month: 'long' }) + ` · ${hm(t.start_ts)} → ${hm(t.end_ts)}`, 60, 270);
   const l100 = t.km > 1 && t.fuel_used_l ? t.fuel_used_l / t.km * 100 : null;
@@ -1532,7 +1532,7 @@ function renderBadge() {
     : live.locked === false ? `<span class="chip" style="color:${C.bad}"><i></i>Abierto</span>` : `<span class="chip" style="color:${C.ok}"><i></i>Cerrado</span>`;
   const src = live && live.source === 'mock' ? `<span class="chip" style="color:${C.wa}">Prueba</span>` : '';
   $('#badge').innerHTML = tab === 'ajustes' ? '' : tab === 'estado' ? state : src;
-  const [sub, title] = outingDetail && !tripDetail && tab === 'viajes' ? [`Escapada · ${outDays(outingDetail)}`, outTitle(outingDetail).toUpperCase()] : tripDetail && tab === 'viajes' ? [`${dayLabel(tripDetail.start_ts)} · ${hm(tripDetail.start_ts)} → ${hm(tripDetail.end_ts)}`, (tripDetail.from || tripDetail.to ? `${(tripDetail.from || '…').toUpperCase()} → ${(tripDetail.to || '…').toUpperCase()}` : `TRAYECTO #${pad2(tripDetail.id)}`)] : tab === 'estado' && carCfg ? [carCfg.model || 'Tu coche', (carCfg.name || 'MI COCHE').toUpperCase()] : TITLES[tab];
+  const [sub, title] = outingDetail && !tripDetail && tab === 'viajes' ? [`Escapada · ${outDays(outingDetail)}`, outTitle(outingDetail).toUpperCase()] : tripDetail && tab === 'viajes' ? [`${dayLabel(tripDetail.start_ts)} · ${hm(tripDetail.start_ts)} → ${hm(tripDetail.end_ts)}`, (tripDetail.from || tripDetail.to ? `${(tripDetail.from || '…').toUpperCase()} → ${(tripDetail.to || '…').toUpperCase()}` : `TRAYECTO #${pad2(tripDetail.n || tripDetail.id)}`)] : tab === 'estado' && carCfg ? [carCfg.model || 'Tu coche', (carCfg.name || 'MI COCHE').toUpperCase()] : TITLES[tab];
   $('#hSub').textContent = sub; $('#hTitle').textContent = title;
 }
 

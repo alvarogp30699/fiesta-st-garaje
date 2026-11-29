@@ -643,6 +643,9 @@ function processCar(db, st, c, opts = {}) {
         if (endF >= 99) { usedL = est; st.fullEst = (st.fullEst || 0) + est; }
         else { usedL = Math.max(est * 0.5, usedL - (st.fullEst || 0)); st.fullEst = 0; }
       } else st.fullEst = 0;
+      // Trayecto corto: el aforador va a saltos y uno de 1-2 km puede salir a 30 l/100. Se acota entre la mitad y 2,2 veces
+      // tu consumo medio (en frío gasta más, pero no tanto); al llenar el depósito se reparte con los litros reales.
+      if (km < 10 && km > 0) usedL = Math.min(km * ref * 2.2 / 100, Math.max(km * ref * 0.5 / 100, usedL));
       const pts = t.pts.slice();
       if (c.location) pts.push([c.location.lat, c.location.lon, 0, c.data_ts || c.ts]);
       const end = c.location ? [c.location.lat, c.location.lon] : t.end;
@@ -1527,6 +1530,9 @@ async function listTrips(env, limit) {
   const price = await priceFinder(env);
   const places = await getPlaces(env);
   const parsed = results.map(r => JSON.parse(r.points || '[]'));
+  // Número de trayecto contando desde el primero de verdad (los ids saltan: los del modo de prueba se borraron)
+  const { results: nums } = await env.DB.prepare('SELECT id, ROW_NUMBER() OVER (ORDER BY start_ts) n FROM trips').all();
+  const num = Object.fromEntries(nums.map(x => [x.id, x.n]));
   const gc = await geoCached(env, parsed.flatMap(pp => pp.length ? [pp[0], pp[pp.length - 1]] : []));
   return {
     places,
@@ -1542,7 +1548,7 @@ async function listTrips(env, limit) {
       const sp = pp.map(p => p[2]);
       const n = 16, spark = [];
       if (sp.length > 1) for (let i = 0; i < n; i++) spark.push(sp[Math.round(i * (sp.length - 1) / (n - 1))]);
-      return { ...t, spark, cost_eur: t.fuel_used_l != null ? round(t.fuel_used_l * price(t.start_ts), 2) : null };
+      return { ...t, n: num[t.id], spark, cost_eur: t.fuel_used_l != null ? round(t.fuel_used_l * price(t.start_ts), 2) : null };
     })
   };
 }
@@ -1593,6 +1599,7 @@ async function elevBackfill(env) {
 async function getTrip(env, id) {
   const t = await env.DB.prepare('SELECT * FROM trips WHERE id = ?').bind(id).first();
   if (!t) throw httpError('Trayecto no encontrado', 404);
+  t.n = (await env.DB.prepare('SELECT COUNT(*) c FROM trips WHERE start_ts <= ?').bind(t.start_ts).first()).c;
   let route = null;
   if (t.start_lat != null && t.end_lat != null) {
     const r = await env.DB.prepare(
@@ -1635,16 +1642,30 @@ async function tripPath(env, t, pts) {
   if (way.length < 2) return null;
   if (way.length > 60) { const k = (way.length - 1) / 59; way = Array.from({ length: 60 }, (_, i) => way[Math.round(i * k)]); }
   try {
-    const url = 'https://router.project-osrm.org/route/v1/driving/' + way.map(p => p[1].toFixed(5) + ',' + p[0].toFixed(5)).join(';') +
-      '?overview=false&steps=true&geometries=geojson&continue_straight=false';
-    const r = await fetch(url, { headers: { 'user-agent': 'fiesta-st-garaje (uso personal)' } });
-    if (!r.ok) { await routeErr(env, t.id, 'HTTP ' + r.status); return null; }
-    const j = await r.json();
-    const route = j.routes && j.routes[0];
-    if (!route || !route.legs || route.legs.length !== way.length - 1) { await routeErr(env, t.id, 'sin ruta ' + (j.code || '')); return null; }
-    // Si sale mucho más larga o corta que los km del cuentakilómetros, no es la que hiciste
-    const km = route.distance / 1000;
-    if (t.km && (km > t.km * 1.4 + 1 || km < t.km * 0.6 - 1)) { await routeErr(env, t.id, 'km ' + round(km, 1) + ' vs ' + t.km); return null; }
+    // Rumbo de cada punto (hacia dónde ibas): evita que el router coja el carril contrario de una autovía y dé la vuelta
+    const brg = (a, b) => { const y = Math.sin((b[1] - a[1]) * Math.PI / 180) * Math.cos(b[0] * Math.PI / 180), x = Math.cos(a[0] * Math.PI / 180) * Math.sin(b[0] * Math.PI / 180) - Math.sin(a[0] * Math.PI / 180) * Math.cos(b[0] * Math.PI / 180) * Math.cos((b[1] - a[1]) * Math.PI / 180); return Math.round((Math.atan2(y, x) * 180 / Math.PI + 360) % 360); };
+    const ask = async (wp, bear) => {
+      let url = 'https://router.project-osrm.org/route/v1/driving/' + wp.map(p => p[1].toFixed(5) + ',' + p[0].toFixed(5)).join(';') +
+        '?overview=false&steps=true&geometries=geojson&continue_straight=false';
+      if (bear) url += '&bearings=' + wp.map((p, i) => i === 0 || i === wp.length - 1 || !(p[2] > 15) ? '' : brg(wp[i - 1], wp[i + 1]) + ',60').join(';');
+      const r = await fetch(url, { headers: { 'user-agent': 'fiesta-st-garaje (uso personal)' } });
+      if (!r.ok) return { err: 'HTTP ' + r.status };
+      const j = await r.json(), route = j.routes && j.routes[0];
+      if (!route || !route.legs || route.legs.length !== wp.length - 1) return { err: 'sin ruta ' + (j.code || '') };
+      return { route, km: route.distance / 1000 };
+    };
+    // Si sale mucho más larga o corta que los km del cuentakilómetros, no es la que hiciste: se reintenta con el rumbo
+    // y, si tampoco, solo con los puntos en los que ibas despacio o parado
+    const okKm = km => !t.km || (km <= t.km * 1.4 + 1 && km >= t.km * 0.6 - 1);
+    let res = await ask(way, false), tries = [res.err || 'km ' + round(res.km, 1)];
+    if (!res.err && !okKm(res.km)) { res = await ask(way, true); tries.push(res.err || 'rumbo ' + round(res.km, 1)); }
+    if (!res.err && !okKm(res.km) && way.length > 3) {
+      const slow = way.filter((p, i) => i === 0 || i === way.length - 1 || !(p[2] > 40));
+      if (slow.length < way.length) { way = slow; res = await ask(way, false); tries.push(res.err || 'despacio ' + round(res.km, 1)); }
+    }
+    if (res.err) { await routeErr(env, t.id, tries.join(' / ')); return null; }
+    if (!okKm(res.km)) { await routeErr(env, t.id, tries.join(' / ') + ' vs ' + t.km); return null; }
+    const route = res.route, km = res.km;
     const legs = route.legs.map((lg, i) => {
       const c = [];
       for (const st of lg.steps || []) for (const q of (st.geometry && st.geometry.coordinates) || []) {
@@ -1659,6 +1680,9 @@ async function tripPath(env, t, pts) {
     });
     const path = { sparse: sparseTrip(pts), km: round(km, 1), legs };
     await env.DB.prepare('UPDATE trips SET path = ? WHERE id = ?').bind(JSON.stringify(path), t.id).run();
+    // Trayectos cortos: el cuentakilómetros va de 1 en 1 km, la ruta da los km con decimales
+    if (t.km != null && t.km < 10 && Math.abs(km - t.km) <= 1.2 && t.duration_s > 0)
+      await env.DB.prepare('UPDATE trips SET km = ?, avg_speed = ? WHERE id = ?').bind(round(km, 1), Math.round(km / (t.duration_s / 3600)), t.id).run();
     return path;
   } catch (e) { await routeErr(env, t.id, String(e && e.message || e)); return null; }
 }
@@ -2145,9 +2169,37 @@ async function geoBackfill(env) {
 }
 
 // En el cron: calcula la ruta por carretera de un trayecto antiguo cada minuto
+// Velocidad punta mínima segura: la media entre dos puntos seguidos del GPS (en línea recta) nunca supera la real
+function segMaxSpeed(pts) {
+  let m = 0;
+  for (let i = 1; i < pts.length; i++) {
+    const dt = (pts[i][3] - pts[i - 1][3]) / 3600e3;
+    if (dt > 0.008 && dt < 0.25) m = Math.max(m, distKm(pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1]) / dt);
+  }
+  return Math.round(m);
+}
+async function fixMaxSpeed(env, t) {
+  const m = segMaxSpeed(JSON.parse(t.points || '[]'));
+  if (m > (t.max_speed || 0) && m < 260) await env.DB.prepare('UPDATE trips SET max_speed = ? WHERE id = ?').bind(m, t.id).run();
+}
+
 async function pathBackfill(env) {
+  if (!(await env.DB.prepare("SELECT 1 FROM kv WHERE k = 'maxfix_v1'").first())) {
+    const { results } = await env.DB.prepare('SELECT id, points, max_speed FROM trips WHERE COALESCE(track, 0) = 0').all();
+    for (const x of results) await fixMaxSpeed(env, x);
+    await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('maxfix_v1', '1')").run();
+  }
+  if (!(await env.DB.prepare("SELECT 1 FROM kv WHERE k = 'kmfix_v1'").first())) { // km con decimales en los cortos ya hechos
+    const { results } = await env.DB.prepare('SELECT id, km, duration_s, path FROM trips WHERE km < 10 AND path IS NOT NULL').all();
+    for (const x of results) {
+      try { const pk = JSON.parse(x.path).km; if (pk != null && Math.abs(pk - x.km) <= 1.2 && x.duration_s > 0)
+        await env.DB.prepare('UPDATE trips SET km = ?, avg_speed = ? WHERE id = ?').bind(round(pk, 1), Math.round(pk / (x.duration_s / 3600)), x.id).run(); } catch (e) {}
+    }
+    await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('kmfix_v1', '1')").run();
+  }
   const t = await env.DB.prepare("SELECT * FROM trips WHERE path IS NULL AND COALESCE(track, 0) = 0 AND circuit IS NULL AND id NOT IN (SELECT CAST(v AS INTEGER) FROM kv WHERE k LIKE 'nopath_%') ORDER BY start_ts DESC LIMIT 1").first();
   if (!t) return;
+  await fixMaxSpeed(env, t);
   const p = await tripPath(env, t, JSON.parse(t.points || '[]'));
   if (!p) await env.DB.prepare('INSERT OR REPLACE INTO kv VALUES (?, ?)').bind('nopath_' + t.id, String(t.id)).run();
 }
