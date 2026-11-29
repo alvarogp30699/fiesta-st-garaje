@@ -371,7 +371,7 @@ function mapIn(id, host, opts = {}) {
     const map = L.map(host, { zoomControl: false, attributionControl: true, scrollWheelZoom: false, boxZoom: false, keyboard: false });
     L.tileLayer(TILE, { attribution: '© OpenStreetMap', maxZoom: 19, }).addTo(map);
     m = maps[id] = { el: host, map, layer: L.layerGroup().addTo(map), fit: null };
-    const refit = () => { map.invalidateSize(); if (m.fit) m.fit(); };
+    const refit = () => { if (maps[id] !== m) return; try { map.invalidateSize(); if (m.fit) m.fit(); } catch (e) { /* mapa ya quitado */ } };
     requestAnimationFrame(refit); setTimeout(refit, 300); setTimeout(refit, 900);
     return m;
   }
@@ -386,7 +386,7 @@ function mapIn(id, host, opts = {}) {
   m.map.invalidateSize();
   m.fit = null;
   // El mapa se crea fuera de la página y al principio mide 0: se vuelve a encuadrar cuando ya tiene tamaño.
-  const refit = () => { m.map.invalidateSize(); if (m.fit) m.fit(); };
+  const refit = () => { try { m.map.invalidateSize(); if (m.fit) m.fit(); } catch (e) { /* mapa ya quitado */ } };
   requestAnimationFrame(refit); setTimeout(refit, 250); setTimeout(refit, 800);
   return m;
 }
@@ -681,7 +681,10 @@ function viewViajes() {
       <div class="col" style="gap:2px"><span class="k">Media</span><span class="m" style="font-size:20px;font-weight:700">${nf(c.avg_min)} <span style="font-size:12px;color:#7d858f">min</span></span></div>
       <div class="col" style="gap:2px"><span class="k">Mejor</span><span class="m" style="font-size:20px;font-weight:700;color:${C.ac}">${nf(c.best_min)} <span style="font-size:12px;color:#7d858f">min</span></span></div>
       <div class="col" style="gap:2px"><span class="k">Coste</span><span class="m" style="font-size:20px;font-weight:700">${c.avg_cost != null ? nf(c.avg_cost, 2) : '—'} <span style="font-size:12px;color:#7d858f">€</span></span></div>
-    </div></div>`).join('');
+    </div>
+    ${c.stop_min != null ? `<span style="font-size:13px;color:#c9ced4">🚦 Parado o en caravana: <b>${nf(c.stop_min, 1)} min</b> de media por viaje</span>` : ''}
+    ${c.slots ? `<span style="font-size:13px;color:#c9ced4">⏰ Saliendo a las <b style="color:${C.ok}">${c.slots[0].at}</b> tardas ${nf(c.slots[0].min)} min; a las <b style="color:${C.wa}">${c.slots[c.slots.length - 1].at}</b>, ${nf(c.slots[c.slots.length - 1].min)} min.</span>` : ''}
+    </div>`).join('');
   if (trackdays && trackdays.length) html += `<div class="k" style="padding:6px 2px 0">Días de circuito</div>` + trackdays.map((d, i) => `
     <div class="pn pad col" style="gap:10px">
       <div class="row"><span style="font-size:15px;font-weight:600">${esc(d.circuit)}</span><span style="font-size:12px;color:#7d858f">${new Date(d.day).toLocaleDateString('es-ES', { day: 'numeric', month: 'short', year: 'numeric' })}</span></div>
@@ -739,7 +742,8 @@ function viewOuting(o) {
     ${o.max_alt != null ? `<div class="row" style="padding:10px 0;border-top:1px solid #1b1e22"><span class="k">Altura máxima</span><span class="m" style="font-size:18px;font-weight:700">${nf(o.max_alt)} m${o.up >= 20 ? ` <span style="font-size:12px;color:#7d858f">· subiste ${nf(o.up)} m en total</span>` : ''}</span></div>` : ''}
     ${o.top_speed ? `<div class="row" style="padding:10px 0;border-top:1px solid #1b1e22"><span class="k">Punta</span><span class="m" style="font-size:18px;font-weight:700">${nf(o.top_speed)} km/h</span></div>` : ''}
   </div>
-  <div class="pn" style="padding:4px 16px"><div class="k" style="padding:12px 0 4px">Trayectos</div>${rows}</div>`;
+  <div class="pn" style="padding:4px 16px"><div class="k" style="padding:12px 0 4px">Trayectos</div>${rows}</div>
+  <div class="btns"><button class="btn sec" id="outImgBtn">Compartir imagen</button></div>`;
 }
 
 function viewTrip(t) {
@@ -830,7 +834,8 @@ async function shareTripImage(t) {
   const pts = (t.points || []).filter(p => p[0] != null);
   const legs = t.path && t.path.legs ? t.path.legs : null;
   // Segmentos a dibujar: por carretera si la hay; si no, entre lecturas
-  const segs = legs ? legs.map(l => ({ c: l.c, s: l.s, dash: t.path.sparse })) : pts.slice(1).map((p, i) => ({ c: [[pts[i][0], pts[i][1]], [p[0], p[1]]], s: p[2] }));
+  const segs = t.list ? t.list.flatMap(x => x.legs.filter(c => c.length > 1).map(c => ({ c, s: null }))) // escapada: todos sus trayectos
+    : legs ? legs.map(l => ({ c: l.c, s: l.s, dash: t.path.sparse })) : pts.slice(1).map((p, i) => ({ c: [[pts[i][0], pts[i][1]], [p[0], p[1]]], s: p[2] }));
   const all = segs.flatMap(s => s.c);
   const box = { x: 60, y: 300, w: W - 120, h: 640 };
   const col = v => v == null || t.max_speed == null ? '#ffd400' : v > 95 ? '#ff4d3d' : v >= 70 ? '#ffb21e' : '#ffd400';
@@ -891,25 +896,27 @@ async function shareTripImage(t) {
   // Textos: el título se reduce hasta caber y, si hace falta, va en dos líneas
   const model = carCfg && carCfg.model ? carCfg.model.split('·')[0].trim() : 'Mi coche';
   g.fillStyle = '#ffd400'; g.font = '700 32px "Chakra Petch", monospace'; g.fillText(model.toUpperCase(), 60, 96);
-  const from = (t.from || '').toUpperCase(), to = (t.to || '').toUpperCase();
+  const from = t.list ? (t.place ? 'ESCAPADA A' : 'ESCAPADA') : (t.from || '').toUpperCase(), to = t.list ? (t.place ? outTitle(t).toUpperCase() : '') : (t.to || '').toUpperCase();
   const maxW = W - 120;
   const fit = (txt, start, min) => { let fs = start; do { g.font = `700 ${fs}px "Chakra Petch", monospace`; if (g.measureText(txt).width <= maxW) return fs; fs -= 2; } while (fs > min); return fs; };
   g.fillStyle = '#f4f5f6';
   if (from || to) {
-    const one = `${from || '…'} → ${to || '…'}`;
+    const one = t.list ? `${from} ${to}`.trim() : `${from || '…'} → ${to || '…'}`;
     const fs1 = fit(one, 66, 46);
     if (g.measureText(one).width <= maxW) { g.font = `700 ${fs1}px "Chakra Petch", monospace`; g.fillText(one, 60, 186); }
     else {
-      const l1 = from || '…', l2 = '→ ' + (to || '…');
+      const l1 = from || '…', l2 = (t.list ? '' : '→ ') + (to || '…');
       const fs = Math.min(fit(l1, 58, 30), fit(l2, 58, 30));
       g.font = `700 ${fs}px "Chakra Petch", monospace`; g.fillText(l1, 60, 158); g.fillText(l2, 60, 158 + fs + 6);
     }
   } else { g.font = '700 66px "Chakra Petch", monospace'; g.fillText(`TRAYECTO #${t.id}`, 60, 186); }
   g.fillStyle = '#7d858f'; g.font = '500 30px "Inter Tight", sans-serif';
-  g.fillText(new Date(t.start_ts).toLocaleDateString('es-ES', { weekday: 'long', day: 'numeric', month: 'long' }) + ` · ${hm(t.start_ts)} → ${hm(t.end_ts)}`, 60, 270);
+  g.fillText(t.list ? `${outDays(t)} · ${t.trips} trayecto${t.trips > 1 ? 's' : ''}` : new Date(t.start_ts).toLocaleDateString('es-ES', { weekday: 'long', day: 'numeric', month: 'long' }) + ` · ${hm(t.start_ts)} → ${hm(t.end_ts)}`, 60, 270);
   const l100 = t.km > 1 && t.fuel_used_l ? t.fuel_used_l / t.km * 100 : null;
   const stats = [['DISTANCIA', nf(t.km, 1) + ' km'], ['TIEMPO', t.duration_s < 3600 ? Math.round(t.duration_s / 60) + ' min' : Math.floor(t.duration_s / 3600) + ' h ' + String(Math.round(t.duration_s % 3600 / 60)).padStart(2, '0')], ['MEDIA', nf(t.avg_speed) + ' km/h'],
     ['PUNTA', t.max_speed != null && !t.max_speed_low ? nf(t.max_speed) + ' km/h' : '—'], ['CONSUMO', l100 ? (t.km < 15 ? '≈' : '') + nf(l100, 1) + ' l/100' : '—'], ['COSTE', t.cost_eur != null ? nf(t.cost_eur, 2) + ' €' : '—']];
+  if (t.list) stats.splice(0, 6, ['DISTANCIA', nf(t.km) + ' km'], ['AL VOLANTE', Math.floor(t.drive_s / 3600) + ' h ' + String(Math.round(t.drive_s % 3600 / 60)).padStart(2, '0')],
+    ['LO MÁS LEJOS', nf(t.far_km) + ' km'], ['ALTURA MÁX.', t.max_alt != null ? nf(t.max_alt) + ' m' : '—'], ['CONSUMO', t.l100 != null ? nf(t.l100, 1) + ' l/100' : '—'], ['COSTE', nf(t.cost_eur, 2) + ' €']);
   stats.forEach(([k, v], i) => {
     const x = 60 + (i % 3) * 330, y = 1020 + Math.floor(i / 3) * 140;
     g.fillStyle = '#7d858f'; g.font = '600 24px "Chakra Petch", monospace'; g.fillText(k, x, y);
@@ -920,7 +927,7 @@ async function shareTripImage(t) {
   try { blob = await new Promise((ok, ko) => cv.toBlob(b => b ? ok(b) : ko(), 'image/png')); }
   catch (e) { flash('No se ha podido crear la imagen'); return; }
   // iOS solo deja compartir justo después de un toque: se enseña la imagen con su botón
-  sheet = { type: 'shareimg', blob, name: `trayecto-${t.id}.png`, url: URL.createObjectURL(blob) }; render();
+  sheet = { type: 'shareimg', blob, name: t.list ? `escapada-${t.id}.png` : `trayecto-${t.id}.png`, url: URL.createObjectURL(blob) }; render();
 }
 
 function adviceBox() {
@@ -1065,6 +1072,8 @@ function expensesCard() {
       <div class="col" style="gap:2px"><span class="k">Km este año</span><span class="m" style="font-size:18px;font-weight:700">${e.km ? nf(e.km) : '—'}</span></div>
       <div class="col" style="gap:2px"><span class="k">Coste real por km</span><span class="m" style="font-size:18px;font-weight:700">${e.eur_km ? nf(e.eur_km * 100, 1) + ' cént.' : '—'}</span></div>
     </div>
+    ${e.eur_km ? `<span style="font-size:13px;color:#c9ced4">De cada km: <b>${nf((e.fuel_km || 0) * 100, 1)} cént.</b> de gasolina y <b>${nf((e.other_km || 0) * 100, 1)} cént.</b> de todo lo demás${e.eur_month ? ` · unos <b style="color:${C.ac}">${nf(e.eur_month, 0)} €/mes</b> en total` : ''}.</span>` : ''}
+    ${e.total > 0 && e.km && e.km < 3000 && e.year === new Date().getFullYear() ? `<p class="muted" style="margin:0">Los km solo cuentan desde que usas la app: si apuntas gastos de antes (seguro, impuesto…), el coste por km sale más alto de lo real hasta que pasen unos meses.</p>` : ''}
     ${cats.map(([k, v]) => `<div class="col" style="gap:4px"><div class="row"><span style="font-size:14px">${esc(k)}</span><span class="m" style="font-size:14px;font-weight:700">${nf(v, 2)} €</span></div><div class="bar"><div style="width:${Math.round(v / max * 100)}%;background:${k === 'Gasolina' ? C.ac : C.blue}"></div></div></div>`).join('') || '<p class="muted">Sin gastos todavía este año.</p>'}
     ${e.items.slice(0, 8).map(x => `<button class="li" data-expense="${esc(x.id)}" style="grid-template-columns:1fr auto"><span class="col" style="gap:2px"><span style="font-size:15px;font-weight:600">${esc(x.desc || x.cat)}</span><span style="font-size:12px;color:#7d858f">${esc(x.cat)} · ${new Date(x.date).toLocaleDateString('es-ES', { day: 'numeric', month: 'short' })}</span></span><span class="m" style="font-size:17px;font-weight:700">${nf(x.eur, 2)} €</span></button>`).join('')}
     <button class="btn sec" data-expense="new">+ Añadir gasto (taller, seguro, ITV, neumáticos…)</button>
@@ -1635,6 +1644,7 @@ function afterRender() {
   };
   const gx = $('#gpxBtn'); if (gx) gx.onclick = () => exportGpx(tripDetail);
   const ix = $('#imgBtn'); if (ix) ix.onclick = () => shareTripImage(tripDetail);
+  const ox = $('#outImgBtn'); if (ox) ox.onclick = () => shareTripImage(outingDetail);
   document.querySelectorAll('[data-fav]').forEach(b => b.onclick = async e => {
     e.preventDefault();
     const s = JSON.parse(b.dataset.fav);
