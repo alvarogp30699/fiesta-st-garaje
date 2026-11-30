@@ -98,6 +98,9 @@ svg text{font-family:var(--mono)}
   <div class="col" style="gap:2px"><span class="k" id="hSub">Tu coche</span><span class="title" id="hTitle">MI COCHE</span></div>
   <div style="display:flex;align-items:center;gap:8px">
     <span id="badge"></span>
+    <button class="chip" id="askBtn" aria-label="Pregúntale a tu coche" style="padding:9px;background:none">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/><path d="M9 11h.01M12 11h.01M15 11h.01" stroke-linecap="round" stroke-width="2.6"/></svg>
+    </button>
     <button class="chip" id="cfgBtn" aria-label="Ajustes" style="padding:9px;background:none">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
     </button>
@@ -1407,6 +1410,23 @@ function sheetHtml() {
       <div class="btns"><button class="btn sec" type="button" data-close>Cerrar</button><button class="btn" type="submit">Guardar nota</button></div>
     </form>`;
   }
+  if (sheet.type === 'ask') {
+    const fmtA = t => esc(t).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/\n/g, '<br>');
+    const log = askMsgs.map(m => `<div style="align-self:${m.role === 'user' ? 'flex-end' : 'flex-start'};max-width:88%;padding:10px 12px;border-radius:14px;font-size:15px;line-height:1.4;
+      background:${m.role === 'user' ? C.ac : '#1a1e23'};color:${m.role === 'user' ? '#0b0c0e' : 'var(--tx)'};${m.err ? 'border:1px solid ' + C.bad : ''}">${fmtA(m.text)}</div>`).join('');
+    const sug = ['¿Cuánto he gastado en gasolina este mes?', '¿Cuál fue mi trayecto más rápido al trabajo?', '¿Cuándo me toca el próximo cambio de aceite?', '¿Cómo voy de neumáticos?', '¿Qué día conviene llenar?'];
+    return `<form class="sheet" id="sheetForm" style="max-height:88vh;display:flex;flex-direction:column;gap:10px" autocomplete="off">
+      <div class="row"><span class="k">Pregúntale a tu coche</span>${askMsgs.length ? '<button type="button" id="askClear" style="font-family:inherit;text-transform:none;letter-spacing:0;background:#1a1e23;color:var(--tx);border:1px solid #2a2f36;border-radius:12px;font-weight:500;font-size:12px;padding:6px 10px">Borrar</button>' : ''}</div>
+      <div id="askLog" style="flex:1;min-height:120px;overflow:auto;display:flex;flex-direction:column;gap:8px">
+        ${askMsgs.length ? log : `<p class="muted" style="margin:0">Pregunta lo que quieras sobre tus trayectos, gasolina, gastos, taller o ruedas. Responde con tus datos.</p>
+        <div style="display:flex;flex-wrap:wrap;gap:6px">${sug.map(q => `<button type="button" data-askq="${esc(q)}" style="font-family:inherit;text-transform:none;letter-spacing:0;background:#1a1e23;color:var(--tx);border:1px solid #2a2f36;border-radius:12px;font-weight:500;font-size:14px;padding:8px 12px;text-align:left">${esc(q)}</button>`).join('')}</div>`}
+        ${sheet.busy ? '<div style="align-self:flex-start;padding:10px 12px;border-radius:14px;background:#1a1e23;color:#7d858f">Pensando…</div>' : ''}
+      </div>
+      <div style="display:flex;gap:8px"><input id="askQ" placeholder="Escribe tu pregunta…" style="flex:1" ${sheet.busy ? 'disabled' : ''}>
+        <button class="btn" type="submit" style="min-width:auto;padding:0 16px" ${sheet.busy ? 'disabled' : ''}>Enviar</button></div>
+      <button class="btn sec" type="button" data-close>Cerrar</button>
+    </form>`;
+  }
   if (sheet.type === 'shareimg') {
     return `<form class="sheet" id="sheetForm" style="max-height:90vh;overflow:auto">
       <span class="k">Imagen del trayecto</span>
@@ -1823,6 +1843,19 @@ async function loadPumpPhoto(ts) {
   } catch (e) { el.remove(); }
 }
 
+// Chat con la IA del servidor: la conversación se guarda en esta sesión
+let askMsgs = (() => { try { return JSON.parse(sessionStorage.getItem('fst_ask') || '[]'); } catch (e) { return []; } })();
+const saveAsk = () => { try { sessionStorage.setItem('fst_ask', JSON.stringify(askMsgs.slice(-20))); } catch (e) {} };
+async function askSend(q) {
+  q = String(q || '').trim();
+  if (!q || !sheet || sheet.busy) return;
+  const history = askMsgs.filter(m => !m.err).slice(-6);
+  askMsgs.push({ role: 'user', text: q }); sheet.busy = true; saveAsk(); render();
+  try { const r = await api('/api/ask', { method: 'POST', body: JSON.stringify({ q, history }) }); askMsgs.push({ role: 'assistant', text: r.answer }); }
+  catch (e) { askMsgs.push({ role: 'assistant', text: e.message || 'No he podido responder', err: true }); }
+  if (sheet && sheet.type === 'ask') { sheet.busy = false; saveAsk(); render(); const i = $('#askQ'); if (i && !matchMedia('(pointer:coarse)').matches) i.focus(); }
+}
+
 function bindSheet() {
   document.querySelectorAll('label[data-pump]').forEach(l => l.addEventListener('click', () => { pumpTs = Number(l.dataset.pump) || null; haptic(); }));
   const bg = $('#sheetBg'); if (!bg) return;
@@ -1830,9 +1863,15 @@ function bindSheet() {
   bg.onclick = e => { if (e.target === bg) closeSheet(); };
   bg.querySelectorAll('[data-close]').forEach(b => b.onclick = closeSheet);
   const form = $('#sheetForm');
+  if (sheet && sheet.type === 'ask') {
+    const lg = $('#askLog'); if (lg) lg.scrollTop = lg.scrollHeight;
+    document.querySelectorAll('[data-askq]').forEach(b => b.onclick = () => askSend(b.dataset.askq));
+    const cl = $('#askClear'); if (cl) cl.onclick = () => { askMsgs = []; saveAsk(); render(); };
+  }
   form.onsubmit = async e => {
     e.preventDefault();
     if (sheet.type === 'shareimg') { shareBlob(sheet.blob, sheet.name, 'Trayecto'); return; } // justo tras el toque, como exige iOS
+    if (sheet.type === 'ask') { askSend($('#askQ').value); return; }
     const btn = form.querySelector('[type=submit]'); btn.disabled = true;
     try {
       if (sheet.type === 'donecost') {
@@ -1949,6 +1988,7 @@ document.querySelectorAll('#nav button').forEach(b => b.onclick = () => {
   go(b.dataset.tab);
 });
 $('#cfgBtn').onclick = () => go('ajustes');
+$('#askBtn').onclick = () => { haptic(); sheet = { type: 'ask' }; render(); };
 window.addEventListener('hashchange', () => { const h = location.hash.slice(1); if (TABS.includes(h) && h !== tab) go(h); });
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && cfg.url && tab !== 'ajustes') { loadLive(); loadFor(tab, true); } else clearTimeout(timer);

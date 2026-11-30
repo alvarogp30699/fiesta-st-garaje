@@ -132,6 +132,8 @@ export default {
       if (m === 'POST' && p === '/api/fuel/fav') return json(await setFavStation(env, await req.json()));
       if (m === 'GET' && p === '/api/fuel/fav/prices') return json(await favPrices(env));
       if (m === 'POST' && p === '/api/fuel/fav/alert') return json(await setFavAlert(env, await req.json()));
+      if (m === 'POST' && p === '/api/ask') return json(await askCar(env, await req.json()));
+      if (m === 'GET' && p === '/api/anomalies') return json({ items: await anomalies(env, true) });
       if (m === 'GET' && p === '/api/outings') return json(await outings(env));
       if (m === 'GET' && (mt = p.match(/^\/api\/outings\/(\d+)$/))) return json(await outings(env, +mt[1]));
       if (m === 'GET' && p === '/api/trips') return json(await listTrips(env, clampInt(url.searchParams.get('limit'), 1, 200, 40)));
@@ -790,6 +792,7 @@ async function daily(env, when) {
   const row = await env.DB.prepare("SELECT v FROM kv WHERE k = 'daily'").first();
   if (row && row.v === day) return;
   await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('daily', ?)").bind(day).run();
+  try { for (const a of await anomalies(env)) await sendPushAll(env, a); } catch (e) { console.error('cosas raras', e); }
 
   try {
     const { items } = await listMaint(env);
@@ -1386,6 +1389,122 @@ async function refuelAdvice(env) {
 
 // ---------- Resumen de un mes ----------
 const MESES = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
+// ---------- IA: pregúntale a tu coche, comentarios y cosas raras ----------
+const AI_TEXT = ['@cf/meta/llama-4-scout-17b-16e-instruct', '@cf/google/gemma-4-26b-a4b-it'];
+async function aiText(env, messages, max = 400) {
+  if (!env.AI) return null;
+  for (const model of AI_TEXT) {
+    try {
+      const out = await env.AI.run(model, { messages, max_tokens: max, temperature: 0.2 });
+      const r = out?.response ?? out?.choices?.[0]?.message?.content ?? null;
+      if (typeof r === 'string' && r.trim()) return r.trim();
+    } catch (e) { console.error('ia', model, e); }
+  }
+  return null;
+}
+const dEs = ts => new Date(ts + 3600e3).toISOString().slice(0, 16).replace('T', ' ');
+// Todo lo que sabe la app del coche, en texto compacto para la IA
+async function carContext(env) {
+  const out = [], add = (t, f) => out.push('## ' + t + '\n' + f);
+  const safe = async (t, fn) => { try { const x = await fn(); if (x) add(t, x); } catch (e) { console.error('ctx', t, e); } };
+  const cfg = await carConfig(env).catch(() => ({}));
+  await safe('Coche', async () => {
+    const snap = await env.DB.prepare('SELECT ts, data FROM snapshots ORDER BY ts DESC LIMIT 1').first();
+    const c = snap ? JSON.parse(snap.data) : {};
+    const places = await getPlaces(env), at = c.location ? placeAt(c.location.lat, c.location.lon, places) : null;
+    return `${cfg.model || 'coche'} (${cfg.name || ''}), depósito ${TANK_L} L. Último dato ${dEs(snap.ts)}: ${c.odometer_km ?? c.odometer} km, gasolina ${c.fuel_pct} %, autonomía del coche ${c.range_km} km, ` +
+      `presiones ${JSON.stringify(c.tyres || {})} bar, vida del aceite ${c.oil_life_pct ?? c.oil_life ?? '?'} %, batería ${c.battery_v ?? '?'} V, motor ${c.ignition}, cerrado ${c.locked ?? '?'}, aparcado en ${at || (c.location ? c.location.lat.toFixed(4) + ',' + c.location.lon.toFixed(4) : '?')}.`;
+  });
+  await safe('Lugares guardados', async () => (await getPlaces(env)).map(p => p.name).join(', '));
+  await safe('Meses', async () => {
+    const now = new Date(Date.now() + 3600e3), ym = d => d.toISOString().slice(0, 7);
+    const ms = [];
+    for (let i = 0; i < 3; i++) ms.push(await monthStats(env, ym(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - i, 1)))));
+    return ms.map(m => `${m.label}: ${m.trips} trayectos, ${m.km} km, ${m.hours} h, ${m.l100 ?? '?'} l/100, gasolina repostada ${m.fuel_eur} € (${m.refuel_l} L), otros gastos ${m.other_eur} €, punta ${m.vmax ?? '?'} km/h, días circuito ${m.track}`).join('\n');
+  });
+  await safe('Depósito y repostajes', async () => {
+    const rf = await getRefuels(env);
+    const tk = rf.tank || {};
+    const head = `Depósito actual: ${tk.km ?? '?'} km desde que llenaste, ${tk.used_l ?? '?'} L gastados, quedan ~${tk.left_l ?? '?'} L, autonomía app ${tk.range_km ?? '?'} km (coche ${tk.car_range_km ?? '?'}). Depósito anterior: ${rf.prev_tank ? rf.prev_tank.l100 + ' l/100' : '?'}. 98 este año: ${rf.l98_year} L, ${rf.extra98_year} € más que con 95.`;
+    return head + '\n' + rf.refuels.slice(0, 15).map(x => `${dEs(x.ts)} ${x.station || '?'} ${x.litres ?? '?'} L ${x.price_total ?? '?'} € (${x.price_l ?? '?'} €/L, ${x.fuel || '95'}) a ${x.odometer} km`).join('\n') +
+      (rf.split ? '\nGasto por tipo (60 días): ' + rf.split.map(c => `${c.label} ${c.km} km ${c.l100} l/100 ${c.eur_month} €/mes`).join('; ') : '');
+  });
+  await safe('Trayectos (más recientes primero)', async () => {
+    const { trips, commute } = await listTrips(env, 80);
+    return trips.map(t => `#${t.n} ${dEs(t.start_ts)}→${dEs(t.end_ts).slice(11)} ${t.track ? 'CIRCUITO ' + (t.circuit || '') : (t.from || '?') + ' → ' + (t.to || '?')} ${t.km} km, ${Math.round(t.duration_s / 60)} min, media ${t.avg_speed} km/h, punta ${t.max_speed ?? '?'}, ${t.fuel_used_l != null && t.km ? round(t.fuel_used_l / t.km * 100, 1) + ' l/100' : ''}, ${t.cost_eur ?? '?'} €`).join('\n') +
+      (commute && commute.length ? '\nTrayectos de siempre: ' + commute.map(c => `${c.route}: ${c.count} viajes, media ${c.avg_min} min, mejor ${c.best_min} min, ${c.avg_cost} €`).join('; ') : '');
+  });
+  await safe('Precio de la gasolina en tu gasolinera favorita', async () => { const x = await refuelAdvice(env); const { days, ...rest } = x; return JSON.stringify(rest); });
+  await safe('Escapadas', async () => (await outings(env)).outings.map(o => `${dEs(o.start_ts).slice(0, 10)} ${o.town || o.place}: ${o.km} km, ${round(o.drive_s / 3600, 1)} h, ${o.cost_eur} €, ${o.l100} l/100, altura máx ${o.max_alt ?? '?'} m`).join('\n'));
+  await safe('Taller', async () => (await listMaint(env)).items.map(i => `${i.name}: ${i.status || 'sin configurar'}${i.last_date ? ', último ' + i.last_date + (i.last_km ? ' a ' + i.last_km + ' km' : '') : ''}${i.eta ? ', toca ~' + i.eta : ''}${i.oil_km_left != null ? ', faltan ~' + i.oil_km_left + ' km' : ''}`).join('\n'));
+  await safe('Neumáticos', async () => { const t = await getTyreSet(env); return t && t.model ? `${t.model} ${t.size || ''}, montados ${t.mounted_date || '?'} a ${t.mounted_km ?? '?'} km, ${t.km ?? '?'} km hechos (${t.track_km} km en ${t.track_days} días de circuito), rotar en ${t.rotate_in_km ?? '?'} km, quedan ~${t.left_km ?? '?'} km${t.eta ? ' (hacia ' + t.eta + ')' : ''}${t.tread_now ? ', dibujo estimado ahora ' + JSON.stringify(t.tread_now) + ' mm' : ''}${t.cold ? ', últimas presiones en frío ' + JSON.stringify(t.cold) : ''}, presiones de diario ${JSON.stringify(await getTyrePrefs(env))}` : null; });
+  await safe('Gastos del año', async () => { const e = await listExpenses(env, new Date().getFullYear()); return `Total ${e.total} € (${JSON.stringify(e.by_cat)}), ${e.km} km, ${e.eur_km ?? '?'} €/km` ; });
+  return out.join('\n\n').slice(0, 24000);
+}
+// Cosas raras: compara lo último con lo normal de TU coche. Cada aviso se repite como mucho una vez por semana.
+async function anomalies(env, all) {
+  const out = [], now = Date.now(), D = 864e5;
+  const once = async (k, a) => {
+    if (all) { out.push(a); return; }
+    const r = await env.DB.prepare('SELECT v FROM kv WHERE k = ?').bind('anom_' + k).first();
+    if (r && now - Number(r.v) < 7 * D) return;
+    await env.DB.prepare('INSERT OR REPLACE INTO kv VALUES (?, ?)').bind('anom_' + k, String(now)).run();
+    out.push(a);
+  };
+  // 1) Consumo: últimos 14 días frente a los 60 anteriores (sin circuito)
+  try {
+    const q = (a, b) => env.DB.prepare('SELECT SUM(fuel_used_l) l, SUM(km) km FROM trips WHERE COALESCE(track, 0) = 0 AND km >= 3 AND fuel_used_l > 0 AND start_ts >= ? AND start_ts < ?').bind(a, b).first();
+    const n = await q(now - 14 * D, now), b = await q(now - 75 * D, now - 14 * D);
+    if (n && b && n.km >= 80 && b.km >= 200) {
+      const ln = n.l / n.km * 100, lb = b.l / b.km * 100;
+      if (ln > lb * 1.2) await once('fuel', { title: '⛽ Estás gastando más de lo normal', url: '#datos', tag: 'anom-fuel',
+        body: `Las dos últimas semanas vas a ${fmt(ln, 1)} l/100 y lo normal en tu coche es ${fmt(lb, 1)} (+${Math.round((ln / lb - 1) * 100)} %). Si no has cambiado de forma de conducir, mira presiones, filtro de aire o si llevas peso de más.` });
+    }
+  } catch (e) { console.error('anom fuel', e); }
+  // 2) Rueda que pierde aire poco a poco: baja más que las otras tres en las lecturas en frío (el frío baja las cuatro por igual)
+  try {
+    const r = await env.DB.prepare("SELECT v FROM kv WHERE k = 'cold_tyres'").first();
+    const h = r ? JSON.parse(r.v).filter(x => now - x.ts < 21 * D) : [];
+    if (h.length >= 4) {
+      const a = h[0], z = h[h.length - 1], keys = ['fl', 'fr', 'rl', 'rr'], name = { fl: 'delantera izquierda', fr: 'delantera derecha', rl: 'trasera izquierda', rr: 'trasera derecha' };
+      const drop = Object.fromEntries(keys.filter(k => a[k] != null && z[k] != null).map(k => [k, a[k] - z[k]]));
+      for (const k of Object.keys(drop)) {
+        const others = Object.keys(drop).filter(x => x !== k).map(x => drop[x]);
+        if (others.length < 2) continue;
+        const extra = drop[k] - others.reduce((s, x) => s + x, 0) / others.length;
+        if (extra >= 0.1) await once('tyre_' + k, { title: '🛞 Una rueda pierde aire', url: '#taller', tag: 'anom-tyre',
+          body: `La ${name[k]} ha bajado ${fmt(extra, 2)} bar más que las otras en ${Math.round((z.ts - a.ts) / D)} días (en frío: de ${fmt(a[k], 2)} a ${fmt(z[k], 2)}). Puede ser un pinchazo lento o la válvula: revísala.` });
+      }
+    }
+  } catch (e) { console.error('anom tyre', e); }
+  // 3) Batería en reposo bajando: media de los mínimos diarios de los últimos 5 días frente a los 25 anteriores
+  try {
+    const { results } = await env.DB.prepare("SELECT date(ts / 1000, 'unixepoch') d, MIN(battery_v) v FROM snapshots WHERE battery_v IS NOT NULL AND json_extract(data, '$.ignition') = 'off' AND ts > ? GROUP BY d ORDER BY d").bind(now - 30 * D).all();
+    if (results.length >= 10) {
+      const last = results.slice(-5), prev = results.slice(0, -5), avg = x => x.reduce((s, y) => s + y.v, 0) / x.length;
+      const ln = avg(last), lp = avg(prev);
+      if (lp - ln >= 0.2 && ln < 12.35) await once('battery', { title: '🔋 La batería va a menos', url: '#motor', tag: 'anom-batt',
+        body: `En reposo está a ${fmt(ln, 2)} V de media estos días y antes a ${fmt(lp, 2)} V. Si haces trayectos muy cortos, uno largo la recarga; si sigue bajando, que te la midan en el taller.` });
+    }
+  } catch (e) { console.error('anom batt', e); }
+  return out;
+}
+
+async function askCar(env, body) {
+  const q = String(body.q || '').trim().slice(0, 500);
+  if (!q) throw httpError('Escribe una pregunta', 400);
+  const ctx = await carContext(env);
+  const cfg = await carConfig(env).catch(() => ({}));
+  const sys = `Eres el asistente de la app del coche${cfg.name ? ' "' + cfg.name + '"' : ''}. Hoy es ${dEs(Date.now())} (hora de España). ` +
+    'Responde siempre en español de España, tuteando, corto y directo: máximo 5 frases o una lista corta. Usa SOLO los datos de abajo; ' +
+    'si algo no está en los datos, dilo y no lo inventes. Haz las cuentas con cuidado. Decimales con coma. No uses tablas.\n\nDATOS DEL COCHE:\n' + ctx;
+  const hist = (Array.isArray(body.history) ? body.history : []).slice(-6).filter(m => m && (m.role === 'user' || m.role === 'assistant') && typeof m.text === 'string')
+    .map(m => ({ role: m.role, content: m.text.slice(0, 1500) }));
+  const a = await aiText(env, [{ role: 'system', content: sys }, ...hist, { role: 'user', content: q }], 500);
+  if (!a) throw httpError('La IA no ha respondido, prueba otra vez', 503);
+  return { answer: a };
+}
+
 async function monthStats(env, ym) {
   const [y, m] = ym.split('-').map(Number);
   const a = Date.UTC(y, m - 1, 1) - 3600e3, b = Date.UTC(y, m, 1) - 3600e3;
@@ -2674,7 +2793,16 @@ async function weeklySummary(env) {
   const { items } = await listMaint(env);
   const due = items.filter(i => i.status === 'vencido' || i.status === 'pronto').length;
   if (due) parts.push(`${due} tarea${due > 1 ? 's' : ''} de taller pendiente${due > 1 ? 's' : ''}`);
-  return { title: '📅 Tu semana con el coche', body: parts.join(' · '), url: '#viajes', tag: 'weekly' };
+  // Una o dos frases de la IA con lo importante de la semana (si no responde, se manda solo con los números)
+  let note = null;
+  try {
+    const { trips: tl } = await listTrips(env, 60);
+    const wk = tl.filter(x => x.start_ts >= now - 7 * 86400e3).map(x => `${dEs(x.start_ts)} ${x.track ? 'circuito' : (x.from || '?') + '→' + (x.to || '?')} ${x.km} km ${Math.round(x.duration_s / 60)} min ${x.fuel_used_l && x.km ? round(x.fuel_used_l / x.km * 100, 1) + ' l/100' : ''} ${x.cost_eur ?? ''} €`).join('\n');
+    note = await aiText(env, [{ role: 'system', content: 'Escribes el comentario de una notificación semanal sobre un coche. En español de España, tuteando, máximo 2 frases cortas (menos de 220 caracteres en total). Di lo más destacable de la semana comparando con la anterior y, si tiene sentido, un consejo práctico. Sin saludos, sin emojis, sin repetir todos los números.' },
+      { role: 'user', content: `Esta semana: ${parts.join(' · ')}\nSemana anterior: ${fmt(p.km)} km, ${fmt(p.eur, 2)} €, ${p.km > 20 && p.l ? fmt(p.l / p.km * 100, 1) + ' l/100' : '?'}\nTrayectos:\n${wk}` }], 120);
+    if (note) note = note.replace(/^["“]|["”]$/g, '').slice(0, 260);
+  } catch (e) { console.error('ia semanal', e); }
+  return { title: '📅 Tu semana con el coche', body: (note ? note + '\n' : '') + parts.join(' · '), url: '#viajes', tag: 'weekly' };
 }
 
 // Al volver a casa de una escapada: notificación con el resumen (5 min después de aparcar, una sola vez)
