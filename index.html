@@ -541,7 +541,7 @@ function trackPrepCard() {
 }
 
 // ---------- Salud y uso del motor (últimos 30 días) ----------
-const GEAR_COL = ['#7d858f', '#4aa3ff', '#2ee59d', '#c9d45a', '#ffd400', '#ffb21e', '#ff4d3d'];
+const GEAR_COL = ['#7d858f', '#4aa3ff', '#2ee59d', '#c9d45a', '#ffd400', '#ffb21e', '#ff4d3d', '#ff7ad9', '#b48cff'];
 function hbars(items, total, col) {
   return items.map(it => { const p = total ? it.n / total * 100 : 0; return `<div style="display:grid;grid-template-columns:92px 1fr 40px;align-items:center;gap:8px;font-size:12px">
     <span class="m" style="color:#b3bac2">${esc(it.label)}</span><div style="height:12px;border-radius:3px;background:#1d2126;overflow:hidden"><div style="height:100%;width:${p.toFixed(1)}%;background:${typeof col === 'function' ? col(it) : col}"></div></div><span class="m" style="text-align:right;font-weight:700">${Math.round(p)} %</span></div>`; }).join('');
@@ -554,7 +554,7 @@ function scatterSvg(e) {
   for (const v of [0, 50, 100, 150, 200]) g += `<text x="${x(v)}" y="${H - 6}" text-anchor="middle" fill="#7d858f" font-size="10">${v}</text>`;
   (e.gear_ratios || []).forEach((r, i) => {
     const vEnd = Math.min(xmax, r * ymax / 1000);
-    g += `<line x1="${x(0)}" y1="${y(0)}" x2="${x(vEnd)}" y2="${y(vEnd / r * 1000)}" stroke="${GEAR_COL[i + 1]}" stroke-width="1" opacity=".45" stroke-dasharray="3 4"/>`;
+    g += `<line x1="${x(0)}" y1="${y(0)}" x2="${x(vEnd)}" y2="${y(vEnd / r * 1000)}" stroke="${GEAR_COL[i + (e.gear_first || 1)]}" stroke-width="1" opacity=".45" stroke-dasharray="3 4"/>`;
     const lx = Math.min(xmax - 8, r * 6.1), ly = lx / r * 1000;
     g += `<text x="${x(lx)}" y="${y(ly) - 4}" fill="${GEAR_COL[i + 1]}" font-size="10" font-weight="700">${i + 1}ª</text>`;
   });
@@ -594,7 +594,7 @@ function engineSections() {
     <span class="k">Tiempo en cada franja de vueltas</span>
     ${hbars(e.rpm_bands, totR, it => ({ 'Ralentí': C.mu, '1.100–2.000': C.blue, '2.000–2.500': '#2ee59d', '2.500–3.000': '#c9d45a', '3.000–4.000': C.ac, '4.000–5.000': C.wa, '+5.000': C.bad })[it.label] || C.ac)}
     <span class="k" style="padding-top:8px">Marcha que llevas</span>
-    ${totG ? hbars(e.gears.map(g => ({ label: g.gear + 'ª', n: g.n, gear: g.gear })), totG, it => GEAR_COL[it.gear]) : '<p class="muted">Aún sin datos de marchas.</p>'}
+    ${totG ? hbars(e.gears.map(g => ({ label: g.gear + 'ª', n: g.n, gear: g.gear })), totG, it => GEAR_COL[it.gear]) : (e.gear_ratios && e.gear_ratios.length ? '<p class="muted">Aún sin datos de marchas.</p>' : '<p class="muted">Aprendiendo las marchas de tu coche: en unos días conduciendo salen solas.</p>')}
     <span class="muted" style="font-size:11px">Sobre ${nf(e.samples)} lecturas en marcha (el coche manda una cada ~2 min). La marcha se calcula con la velocidad y las vueltas.</span>
   </div>
   <div class="pn pad col" style="gap:6px">
@@ -770,7 +770,7 @@ function viewTrip(t) {
   const chart = (title, key, o) => ser.filter(p => p[key] != null).length > 2 ? `<div class="pn pad col" style="gap:8px"><span class="k">${title}</span>${lineChart(ser.filter(p => p[key] != null), key, { dayTicks: false, label: title, ...o })}</div>` : '';
   const gearTotal = st && st.gears ? Object.values(st.gears).reduce((a, b) => a + b, 0) : 0;
   const gears = gearTotal ? `<div class="pn pad col" style="gap:10px"><span class="k">Marchas (calculadas por velocidad y rpm)</span>
-    <div style="display:flex;gap:6px;align-items:flex-end;height:70px">${[1, 2, 3, 4, 5, 6].map(g => { const n = st.gears[g] || 0, pc = n / gearTotal; return `<div class="col" style="flex:1;align-items:center;gap:4px"><div style="width:100%;height:${Math.max(3, pc * 54)}px;background:${g === 6 ? C.ac : '#3a4048'};border-radius:4px"></div><span class="m" style="font-size:12px;color:#7d858f">${g}ª</span></div>`; }).join('')}</div></div>` : '';
+    <div style="display:flex;gap:6px;align-items:flex-end;height:70px">${Array.from({ length: Math.max(6, ...Object.keys(st.gears).map(Number)) }, (_, i) => i + 1).map(g => { const n = st.gears[g] || 0, pc = n / gearTotal; return `<div class="col" style="flex:1;align-items:center;gap:4px"><div style="width:100%;height:${Math.max(3, pc * 54)}px;background:${g === 6 ? C.ac : '#3a4048'};border-radius:4px"></div><span class="m" style="font-size:12px;color:#7d858f">${g}ª</span></div>`; }).join('')}</div></div>` : '';
   const tyre = st && st.tyre_rise && (st.tyre_rise.front || st.tyre_rise.rear) ? `<div class="pn pad col" style="gap:8px"><span class="k">Presiones al calentarse</span>
     <div class="row"><span>Delante</span><span class="m" style="font-weight:700">${nf(st.tyre_rise.from[0], 2)} → ${nf(st.tyre_rise.to[0], 2)} <span style="color:${C.ac}">(${st.tyre_rise.front >= 0 ? '+' : ''}${nf(st.tyre_rise.front, 2)})</span></span></div>
     <div class="row"><span>Detrás</span><span class="m" style="font-weight:700">${nf(st.tyre_rise.from[1], 2)} → ${nf(st.tyre_rise.to[1], 2)} <span style="color:${C.ac}">(${st.tyre_rise.rear >= 0 ? '+' : ''}${nf(st.tyre_rise.rear, 2)})</span></span></div></div>` : '';
@@ -1963,7 +1963,7 @@ async function enablePush() {
   if (!('serviceWorker' in navigator) || !('PushManager' in window) || typeof Notification === 'undefined')
     throw new Error('Este navegador no admite avisos. En iPhone, abre la app desde el icono de la pantalla de inicio.');
   const perm = await Notification.requestPermission();
-  if (perm !== 'granted') throw new Error('No has dado permiso. Puedes activarlo en Ajustes del iPhone → Notificaciones → Fiesta ST.');
+  if (perm !== 'granted') throw new Error(`No has dado permiso. Puedes activarlo en Ajustes del iPhone → Notificaciones → ${document.querySelector('meta[name="apple-mobile-web-app-title"]')?.content || 'la app'}.`);
   const reg = await navigator.serviceWorker.ready;
   const { key } = await api('/api/push/key');
   let sub = await reg.pushManager.getSubscription();

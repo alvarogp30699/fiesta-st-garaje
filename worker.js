@@ -145,7 +145,7 @@ export default {
       if (m === 'GET' && p === '/api/push/key') return json({ key: (await vapidKeys(env)).pub });
       if (m === 'POST' && p === '/api/push/subscribe') return json(await subscribe(env, await req.json()));
       if (m === 'POST' && p === '/api/push/test') {
-        return json(await sendPushAll(env, { title: 'Fiesta ST', body: 'Los avisos funcionan correctamente.', url: '#estado', tag: 'test' }));
+        return json(await sendPushAll(env, { title: CAR_LABEL, body: 'Los avisos funcionan correctamente.', url: '#estado', tag: 'test' }));
       }
       return json({ error: 'Ruta no encontrada' }, 404);
     } catch (e) {
@@ -353,16 +353,19 @@ function mapTelemetry(data) {
   for (const k in tyres) if (!tyres_low.includes(k) && tyre_ref[k] && tyres[k] < tyre_ref[k] * 0.88) tyres_low.push(k);
   const side = x => (x === 'DRIVER' ? 'izq.' : x === 'PASSENGER' ? 'der.' : '');
   const doors = Array.isArray(m.doorStatus) ? m.doorStatus : [];
-  const doors_open = doors.filter(d => d.value && !/CLOSED|UNKNOWN|UNDEFINED/i.test(String(d.value)))
+  // Solo cuenta como abierto lo que Ford marca claramente como abierto (otros modelos mandan valores raros: NOT_SUPPORTED, INVALID…)
+  const isOpen = v => /OPEN|AJAR/i.test(String(v)) && !/CLOSED|NOT_?OPEN/i.test(String(v));
+  const doors_open = doors.filter(d => d.value && isOpen(d.value))
     .map(d => {
       const p = d.vehiclePart || d.vehicleDoor;
       if (p === 'UNSPECIFIED_FRONT') return 'puerta delantera ' + side(d.vehicleSide);
       return DOORS_ES[p] || String(p || 'puerta').toLowerCase();
     });
-  if (val('hoodStatus') && !/CLOSED|UNDEFINED/i.test(String(val('hoodStatus')))) doors_open.push('capó');
+  if (val('hoodStatus') && isOpen(val('hoodStatus'))) doors_open.push('capó');
   const windows_open = (Array.isArray(m.windowStatus) ? m.windowStatus : [])
-    .filter(w => { const r = w.value && w.value.doubleRange; return r ? num(r.upperBound) > 0 : w.value && !/CLOSED|UNDEFINED/i.test(String(w.value)); })
-    .map(w => 'ventana ' + (/REAR/.test(w.vehicleWindow) ? 'trasera ' : 'delantera ') + side(w.vehicleSide));
+    // Rango en %: unos pocos de holgura no es "abierta" (hay coches que marcan 1-4 % con la ventana subida)
+    .filter(w => { const r = w.value && w.value.doubleRange; return r ? num(r.lowerBound) > 5 || num(r.upperBound) > 10 : w.value && /OPEN|BTWN|PARTIAL|VENT/i.test(String(w.value)) && !/CLOSED/i.test(String(w.value)); })
+    .map(w => /ROOF|SUN/i.test(String(w.vehicleWindow)) ? 'techo solar' : 'ventana ' + (/REAR/.test(w.vehicleWindow) ? 'trasera ' : 'delantera ') + side(w.vehicleSide));
   let locked = null;
   const lk = m.doorLockStatus;
   if (Array.isArray(lk)) {
@@ -588,7 +591,7 @@ function processCar(db, st, c, opts = {}) {
   if (running) {
     if (!st.trip) {
       if (opts.guard && guardActive(opts.guard, c.ts)) {
-        notes.push({ title: '⚠️ El coche se ha encendido', body: `Tu Fiesta ST se ha puesto en marcha a las ${hhmm(c.ts)}. Si no eres tú, revisa dónde está.`, url: '#estado', tag: 'guard', urgent: true });
+        notes.push({ title: '⚠️ El coche se ha encendido', body: `${CAR_LABEL === 'Tu coche' ? 'Tu coche' : CAR_LABEL} se ha puesto en marcha a las ${hhmm(c.ts)}. Si no eres tú, revisa dónde está.`, url: '#estado', tag: 'guard', urgent: true });
       }
       if (c.tyres && !c.track && (c.coolant_c ?? c.oil_c ?? 99) < 45) st.coldTyres = { ts: c.data_ts || c.ts, ...c.tyres };
       st.trip = {
@@ -695,7 +698,7 @@ function processCar(db, st, c, opts = {}) {
   } else st.unlockedSince = null;
   if (c.track) for (const k in cur) if (k.startsWith('tyre_')) delete cur[k];
   for (const k in cur) {
-    if (!st.alerts.includes(k)) notes.push({ title: 'Fiesta ST', body: cur[k], url: '#estado', tag: k });
+    if (!st.alerts.includes(k)) notes.push({ title: CAR_LABEL, body: cur[k], url: '#estado', tag: k });
   }
   st.alerts = Object.keys(cur);
   return { stmts, notes };
@@ -848,8 +851,12 @@ async function prepare(env) {
   ]);
   const ccRow = ccRes;
   try { CUSTOM_CIRCUITS = JSON.parse((ccRow && ccRow.results[0] && ccRow.results[0].v) || '[]'); } catch (e) { CUSTOM_CIRCUITS = []; }
-  try { const cc = await db.prepare("SELECT v FROM kv WHERE k = 'car_cfg'").first(); if (cc) { const o = JSON.parse(cc.v); if (o.tank_l > 20 && o.tank_l < 150) TANK_L = o.tank_l; } } catch (e) {}
-  try { const g = await db.prepare("SELECT v FROM kv WHERE k = 'gear_ratios'").first(); if (g) { const a = JSON.parse(g.v); if (Array.isArray(a) && a.length === 6) GEAR_KMH_PER_1000 = a; } } catch (e) {}
+  try { const cc = await db.prepare("SELECT v FROM kv WHERE k = 'car_cfg'").first(); if (cc) { const o = JSON.parse(cc.v); if (o.tank_l > 20 && o.tank_l < 150) TANK_L = o.tank_l; CAR_MODEL = o.model || ''; CAR_LABEL = o.name || o.model || 'Tu coche'; } } catch (e) {}
+  // Marchas: el Fiesta ST trae sus relaciones de serie; cualquier otro coche las aprende de sus propios datos
+  if (!isFiesta()) { GEAR_KMH_PER_1000 = []; GEAR_FIRST = 1; }
+  try { const g = await db.prepare("SELECT v FROM kv WHERE k = 'gear_ratios'").first(); if (g) { const a = JSON.parse(g.v);
+    if (Array.isArray(a) && a.length === 6 && isFiesta()) GEAR_KMH_PER_1000 = a;
+    else if (a && Array.isArray(a.r) && a.r.length >= 4) { GEAR_KMH_PER_1000 = a.r; GEAR_FIRST = a.first || 1; } } } catch (e) {}
   const s = (srcRow.results && srcRow.results[0] && srcRow.results[0].v) || env.SOURCE || 'mock';
   if (ready && s === SRC) return;
   SRC = s;
@@ -1239,7 +1246,7 @@ async function trackPrep(env) {
   add(before, oil == null ? 'i' : oil >= 30 ? 'ok' : 'w', 'Aceite', `${oil != null ? `Vida del aceite ${oil} %. ` : ''}Comprueba el nivel con la varilla en llano y en frío: en pista el motor gasta algo de aceite y en curvas largas un nivel bajo puede dejar sin presión.${oil != null && oil < 30 ? ' Con tan poca vida, mejor cambiarlo antes.' : ''}`);
   // Gasolina
   const fuelL = car.fuel_pct != null ? car.fuel_pct / 100 * TANK_L : null;
-  add(before, 'i', 'Gasolina', `En pista el ST gasta unos 25–30 l/100: una tanda de 20 vueltas en Albacete son ~20 L. ${fuelL != null ? `Ahora llevas ~${fmt(fuelL, 0)} L. ` : ''}Ve con el depósito lleno y mira dónde repostar cerca del circuito.`);
+  add(before, 'i', 'Gasolina', `En pista ${isFiesta() ? 'el ST' : 'el coche'} gasta unos 25–30 l/100: una tanda de 20 vueltas en Albacete son ~20 L. ${fuelL != null ? `Ahora llevas ~${fmt(fuelL, 0)} L. ` : ''}Ve con el depósito lleno y mira dónde repostar cerca del circuito.`);
   // Después: según el último día de circuito
   const last = (td.days || [])[0];
   const extraKm = ts.track_extra_km || 0;
@@ -1268,7 +1275,7 @@ async function setCarConfig(env, b) {
     tank_l: t > 20 && t < 150 ? Math.round(t) : cur.tank_l
   };
   await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('car_cfg', ?)").bind(JSON.stringify(o)).run();
-  TANK_L = o.tank_l;
+  TANK_L = o.tank_l; CAR_MODEL = o.model || ''; CAR_LABEL = o.name || o.model || 'Tu coche';
   return o;
 }
 
@@ -1626,7 +1633,7 @@ async function engineStats(env, days) {
   const month0 = new Date(Date.now() + 3600e3); month0.setUTCDate(1); month0.setUTCHours(0, 0, 0, 0);
   return {
     days, samples: live.length, trips: per.length, score, tips,
-    rpm_bands: rpmBands, gears, gear_ratios: GEAR_KMH_PER_1000, scatter,
+    rpm_bands: rpmBands, gears, gear_ratios: GEAR_KMH_PER_1000, gear_first: GEAR_FIRST, scatter,
     warm: per.filter(p => p.warm_min != null || !p.reached).map(p => ({ id: p.id, ts: p.ts, min: p.warm_min, reached: p.reached, km: p.km })),
     max_temp_trips: per.map(p => ({ id: p.id, ts: p.ts, t: p.max_temp })).filter(p => p.t),
     alternator: altS.map(p => ({ ts: p.ts, v: p.alt_v })), alt_avg: altAvg,
@@ -1814,17 +1821,21 @@ const r2 = v => v == null ? null : Math.round(v * 100) / 100;
 // Relación km/h por cada 1.000 rpm de cada marcha (Fiesta ST Mk8, aprox.): sirve para deducir la marcha,
 // porque en cambio manual Ford no la manda.
 let GEAR_KMH_PER_1000 = [7.6, 13.4, 20.3, 27.0, 33.6, 40.6]; // se afinan solas con tus datos (calibrateGears)
+let GEAR_FIRST = 1;        // número de la marcha más corta que se ha visto (si nunca vas en 1ª a más de 12 km/h, empieza en 2ª)
+let CAR_MODEL = '', CAR_LABEL = 'Tu coche';
+const isFiesta = () => /fiesta/i.test(CAR_MODEL);
 function gearFrom(speed, rpm) {
-  if (!speed || speed < 8 || !rpm || rpm < 1100) return null;
+  if (!speed || speed < 8 || !rpm || rpm < 1100 || !GEAR_KMH_PER_1000.length) return null;
   const r = speed / (rpm / 1000);
   let best = null, err = 1e9;
-  GEAR_KMH_PER_1000.forEach((g, i) => { const e = Math.abs(r - g) / g; if (e < err) { err = e; best = i + 1; } });
+  GEAR_KMH_PER_1000.forEach((g, i) => { const e = Math.abs(r - g) / g; if (e < err) { err = e; best = i + GEAR_FIRST; } });
   return err < 0.12 ? best : null; // embrague pisado o punto muerto: sin marcha
 }
 
 // Afina las relaciones de cambio con las lecturas reales (velocidad/rpm estables en cada marcha)
 async function calibrateGears(env) {
   const { results } = await env.DB.prepare("SELECT data FROM snapshots WHERE ts > ? ORDER BY ts").bind(Date.now() - 60 * 86400e3).all();
+  if (!isFiesta()) return learnGears(env, results);
   const buckets = GEAR_KMH_PER_1000.map(() => []);
   for (const r of results) {
     let c; try { c = JSON.parse(r.data); } catch (e) { continue; }
@@ -1842,6 +1853,30 @@ async function calibrateGears(env) {
     await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('gear_ratios', ?)").bind(JSON.stringify(next)).run();
   }
   return { ratios: GEAR_KMH_PER_1000, samples: buckets.map(b => b.length) };
+}
+
+// Cualquier coche: busca los grupos de velocidad/rpm que más se repiten (cada grupo es una marcha)
+async function learnGears(env, results) {
+  const rs = [];
+  for (const r of results) {
+    let c; try { c = JSON.parse(r.data); } catch (e) { continue; }
+    if (c.speed_kmh >= 10 && c.rpm >= 1300 && !(c.brake_pct > 0)) rs.push(c.speed_kmh / (c.rpm / 1000));
+  }
+  if (rs.length < 40) return { ratios: GEAR_KMH_PER_1000, first: GEAR_FIRST, samples: rs.length, learning: true };
+  rs.sort((a, b) => a - b);
+  // Grupos de lecturas pegadas (menos de un 4 % entre una y la siguiente); los de muy pocas lecturas son cambios de marcha o embrague
+  let groups = [], g = [rs[0]];
+  for (let i = 1; i < rs.length; i++) { if (rs[i] > rs[i - 1] * 1.04) { groups.push(g); g = []; } g.push(rs[i]); }
+  groups.push(g);
+  const minN = Math.max(4, Math.round(rs.length * 0.02));
+  let med = groups.filter(x => x.length >= minN).map(x => x[Math.floor(x.length / 2)]);
+  // Dos grupos a menos de un 10 % son la misma marcha
+  med = med.reduce((a, m) => { if (a.length && m < a[a.length - 1] * 1.1) a[a.length - 1] = (a[a.length - 1] + m) / 2; else a.push(m); return a; }, []);
+  if (med.length < 4 || med.length > 8) return { ratios: GEAR_KMH_PER_1000, first: GEAR_FIRST, samples: rs.length, learning: true };
+  const first = med[0] >= 11 ? 2 : 1; // la 1ª suele dar menos de 10 km/h cada 1.000 rpm
+  GEAR_KMH_PER_1000 = med.map(x => round(x, 2)); GEAR_FIRST = first;
+  await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('gear_ratios', ?)").bind(JSON.stringify({ r: GEAR_KMH_PER_1000, first, n: rs.length })).run();
+  return { ratios: GEAR_KMH_PER_1000, first, samples: rs.length };
 }
 
 // Tipo de vía por km recorridos: la velocidad media entre dos puntos seguidos del GPS (no la instantánea,
