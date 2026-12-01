@@ -453,6 +453,8 @@ function mapTelemetry(data) {
     speed_kmh: running ? Math.round((num(val('speed')) || 0) * 3.6) : 0, // Ford la manda en m/s
     gear: running ? (GEARS[String(gearRaw).toUpperCase()] ?? gearRaw ?? gearFrom(Math.round((num(val('speed')) || 0) * 3.6), num(val('engineSpeed')))) : null,
     rpm: running ? Math.round(num(val('engineSpeed')) || 0) : 0,
+    // Par que sale del motor hacia la caja (N·m) y la potencia que da a esas vueltas (kW = N·m × rpm / 9549)
+    torque_nm: running && num(val('torqueAtTransmission')) > 0 && num(val('torqueAtTransmission')) < 700 ? Math.round(num(val('torqueAtTransmission'))) : null,
     throttle_pct: running ? Math.round(num(val('acceleratorPedalPosition')) || 0) : 0,
     brake_pct: running && (brake === true || /ON|APPLIED|PRESS/i.test(String(brake))) ? 100 : 0,
     oil_c: num(val('engineOilTemp')),
@@ -1715,8 +1717,18 @@ async function engineStats(env, days) {
     const k = c.data_ts || c.ts; if (seen.has(k)) continue; seen.add(k);
     const trip = trips.find(t => k >= t.start_ts - 60e3 && k <= t.end_ts + 60e3);
     if (!trip) continue;
-    S.push({ ts: k, trip, spd: c.speed_kmh || 0, rpm: c.rpm || 0, temp: c.oil_c ?? c.coolant_c ?? null, bat: c.battery_v, gear: gearFrom(c.speed_kmh, c.rpm) });
+    S.push({ ts: k, trip, spd: c.speed_kmh || 0, rpm: c.rpm || 0, temp: c.oil_c ?? c.coolant_c ?? null, bat: c.battery_v, gear: gearFrom(c.speed_kmh, c.rpm), tq: c.torque_nm ?? null, kw: powerKw(c) });
   }
+  // Curva de potencia y par: lo máximo visto en cada tramo de 500 rpm (con más datos se va llenando)
+  const pw = S.filter(p => p.kw != null);
+  const curve = [];
+  for (let r0 = 1000; r0 < 7000; r0 += 500) {
+    const b = pw.filter(p => p.rpm >= r0 && p.rpm < r0 + 500);
+    if (b.length) curve.push({ rpm: r0 + 250, kw: Math.max(...b.map(p => p.kw)), tq: Math.max(...b.map(p => p.tq || 0)), n: b.length });
+  }
+  const topKw = pw.length ? pw.reduce((a, p) => p.kw > a.kw ? p : a) : null;
+  const power = pw.length ? { samples: pw.length, curve, max_kw: topKw.kw, max_cv: Math.round(topKw.kw * 1.3596), at_rpm: topKw.rpm, at_ts: topKw.ts, trip_id: topKw.trip.id,
+    max_torque: Math.max(...pw.map(p => p.tq || 0)), avg_kw: Math.round(pw.filter(p => p.spd > 0).reduce((a, p) => a + p.kw, 0) / Math.max(1, pw.filter(p => p.spd > 0).length)) } : null;
   const live = S.filter(p => p.rpm > 0);
   // Tiempo en cada franja de vueltas (cada lectura vale lo mismo: llegan cada ~2 min)
   const BANDS = [[0, 1100, 'Ralentí'], [1100, 2000, '1.100–2.000'], [2000, 2500, '2.000–2.500'], [2500, 3000, '2.500–3.000'], [3000, 4000, '3.000–4.000'], [4000, 5000, '4.000–5.000'], [5000, 9000, '+5.000']];
@@ -1771,7 +1783,7 @@ async function engineStats(env, days) {
   const month0 = new Date(Date.now() + 3600e3); month0.setUTCDate(1); month0.setUTCHours(0, 0, 0, 0);
   return {
     days, samples: live.length, trips: per.length, score, tips,
-    rpm_bands: rpmBands, gears, gear_ratios: GEAR_KMH_PER_1000, gear_first: GEAR_FIRST, scatter,
+    rpm_bands: rpmBands, gears, gear_ratios: GEAR_KMH_PER_1000, gear_first: GEAR_FIRST, scatter, power,
     warm: per.filter(p => p.warm_min != null || !p.reached).map(p => ({ id: p.id, ts: p.ts, min: p.warm_min, reached: p.reached, km: p.km })),
     max_temp_trips: per.map(p => ({ id: p.id, ts: p.ts, t: p.max_temp })).filter(p => p.t),
     alternator: altS.map(p => ({ ts: p.ts, v: p.alt_v })), alt_avg: altAvg,
@@ -2036,6 +2048,11 @@ function roadMix(t) {
 }
 
 // Lecturas del coche durante el trayecto (una por cada dato nuevo que mandó)
+function powerKw(c) {
+  if (c.torque_nm == null || !c.rpm || c.rpm < 800) return null;
+  const kw = c.torque_nm * c.rpm / 9549;
+  return kw > 0 && kw < 400 ? Math.round(kw) : null;
+}
 async function tripSeries(env, t) {
   const { results } = await env.DB.prepare('SELECT data FROM snapshots WHERE ts BETWEEN ? AND ? ORDER BY ts')
     .bind(t.start_ts - 60e3, t.end_ts + 300e3).all();
@@ -2047,7 +2064,7 @@ async function tripSeries(env, t) {
     seen.add(k);
     const ty = c.tyres || {};
     series.push({ ts: k, spd: c.speed_kmh || 0, rpm: c.rpm || 0, temp: c.oil_c ?? c.coolant_c ?? null, fuel: c.fuel_pct, bat: c.battery_v,
-      thr: c.throttle_pct || 0, brake: c.brake_pct || 0, gear: gearFrom(c.speed_kmh, c.rpm),
+      thr: c.throttle_pct || 0, brake: c.brake_pct || 0, gear: gearFrom(c.speed_kmh, c.rpm), tq: c.torque_nm ?? null, kw: powerKw(c),
       tf: ty.fl != null && ty.fr != null ? r2((ty.fl + ty.fr) / 2) : null, tr: ty.rl != null && ty.rr != null ? r2((ty.rl + ty.rr) / 2) : null });
   }
   const moving = series.filter(p => p.spd > 0);
@@ -2058,6 +2075,9 @@ async function tripSeries(env, t) {
     tyre_rise: (() => { const a = series.find(p => p.tf != null), b = [...series].reverse().find(p => p.tf != null); return a && b ? { front: r2(b.tf - a.tf), rear: r2(b.tr - a.tr), from: [a.tf, a.tr], to: [b.tf, b.tr] } : null; })(),
     alternator_v: (() => { const v = series.filter(p => p.rpm > 1500 && p.bat).map(p => p.bat); return v.length ? r2(v.reduce((a, b) => a + b, 0) / v.length) : null; })(),
     gears: (() => { const g = {}; for (const p of series) if (p.gear) g[p.gear] = (g[p.gear] || 0) + 1; return g; })(),
+    max_torque: (() => { const v = series.filter(p => p.tq != null).map(p => p.tq); return v.length ? Math.max(...v) : null; })(),
+    max_kw: (() => { const v = series.filter(p => p.kw != null).map(p => p.kw); return v.length ? Math.max(...v) : null; })(),
+    avg_kw: (() => { const v = series.filter(p => p.kw != null && p.spd > 0); return v.length ? Math.round(v.reduce((a, p) => a + p.kw, 0) / v.length) : null; })(),
     cold_revs: (() => { const c = series.filter(p => p.temp != null && p.temp < 70 && p.rpm > 3000); return c.length ? { rpm: Math.max(...c.map(p => p.rpm)), temp: Math.min(...c.map(p => p.temp)) } : null; })()
   } : null;
   return { series, stats };
