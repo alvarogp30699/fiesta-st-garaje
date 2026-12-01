@@ -135,7 +135,7 @@ try { cfg = JSON.parse(localStorage.getItem('fst_cfg') || '{}'); } catch (e) {}
 cfg.fuel = cfg.fuel === '95' ? '95' : '98';
 const hashTab = location.hash.slice(1);
 let tab = !(cfg.url && cfg.key) ? 'ajustes' : TABS.includes(hashTab) ? hashTab : 'estado';
-let outings = null, outingDetail = null;
+let outings = null, outingDetail = null, lockMsg = '';
 let live = null, hist = null, battery = null, refuels = null, trips = null, records = null, tripDetail = null, maint = null, fuel = null, fuelErr = null;
 let error = null, notice = null, timer = null, sheet = null, loaded = {}, animate = true;
 let trackPrepData = null, prepTab = 'antes';
@@ -445,7 +445,7 @@ function viewEstado(c) {
   const age = Date.now() - (c.data_ts || c.ts);
   const stale = c.source === 'ford' && !running && age > 15 * 60e3;
   return `
-  ${stale ? `<div class="pn pad row" style="gap:10px"><div class="col" style="gap:2px;min-width:0"><span class="k">Último dato del coche</span><span style="font-size:14px">${hm(c.data_ts)} · ${ago(c.data_ts)}. El coche está dormido.</span></div>
+  ${stale ? `<div class="pn pad row" style="gap:10px"><div class="col" style="gap:2px;min-width:0"><span class="k">Último dato del coche</span><span style="font-size:14px">${hm(c.data_ts)} · ${ago(c.data_ts)}. ${c.conn && /DISCONN/i.test(c.conn.state) && c.ignition && c.ignition !== 'off' ? `Sin cobertura desde las ${hm(c.conn.ts)}.` : c.conn && /DISCONN/i.test(c.conn.state) ? `El coche está dormido (módem desconectado desde las ${hm(c.conn.ts)}, es normal aparcado).` : 'El coche está dormido.'}</span></div>
     <button class="btn" id="refreshCar" style="min-height:44px;padding:0 12px;flex:none">Actualizar</button></div>` : ''}
   ${c.track ? `<button class="pn pad row" data-go="motor" style="width:100%;text-align:left"><span class="k" style="color:${C.ac}">${c.track.circuit ? '🏁 ' + esc(c.track.circuit) : 'Modo circuito activo'}</span><span style="font-size:13px;color:#7d858f">${c.track.auto ? 'automático' : 'hasta las ' + hm(c.track.until)} · sin avisos de presión</span></button>` : ''}
   ${(c.alerts || []).map(a => `<div class="alert">${esc(a)}${stale ? ` <span style="font-weight:500;opacity:.75">(dato de las ${hm(c.data_ts)})</span>` : ''}</div>`).join('')}
@@ -468,6 +468,9 @@ function viewEstado(c) {
     <div class="pn col" style="padding:12px;gap:6px;border-radius:12px"><span class="k">Batería</span><span class="m" style="font-size:20px;font-weight:700">${c.battery_v != null ? nf(c.battery_v, 1) + ' V' : c.battery_soc != null ? nf(c.battery_soc) + ' %' : '—'}</span><span style="font-size:11px;color:${bCol}">${bTxt}${c.battery_soc != null && c.battery_v != null ? ' · ' + nf(c.battery_soc) + ' %' : ''}${battery && battery.status === 'bajando' ? ' · bajando' : ''}</span></div>
     <div class="pn col" style="padding:12px;gap:6px;border-radius:12px"><span class="k">Puertas</span><span class="m" style="font-size:20px;font-weight:700;color:${c.lock_checking ? C.wa : open.length ? C.bad : C.ok}">${c.lock_checking ? '…' : open.length ? 'ABIERTO' : 'OK'}</span>${c.lock_checking ? `<span style="font-size:11px;color:${C.wa}">Recién aparcado: comprobando</span>` : open.length ? `<span style="font-size:11px;color:${C.bad}">${esc(open.join(', '))}</span>` : ''}</div>
   </div>
+  ${live && live.source === 'ford' && c.ignition === 'off' ? `<div class="pn pad col" style="gap:10px">
+    <div class="col" style="gap:2px;min-width:0"><span class="k">Cierre a distancia</span><span style="font-size:13px;color:#7d858f">${lockMsg ? esc(lockMsg) : c.last_lock_cmd && Date.now() - c.last_lock_cmd.ts < 86400e3 ? `Última orden: ${/unlock/i.test(c.last_lock_cmd.name) ? 'abrir' : 'cerrar'} a las ${hm(c.last_lock_cmd.ts)} · ${/success/i.test(c.last_lock_cmd.to) ? 'hecho ✓' : /fail|error|timeout/i.test(c.last_lock_cmd.to) ? 'no se pudo' : 'en curso'}` : 'El coche tarda unos 20-40 s en responder.'}</span></div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px"><button class="btn sec" id="lockBtn" style="min-height:44px">🔒 Cerrar</button><button class="btn sec" id="unlockBtn" style="min-height:44px">🔓 Abrir</button></div></div>` : ''}
   ${loc ? `<div class="pn" style="padding:10px;display:flex;align-items:center;gap:12px">
     <div id="parkMapHost" class="mini"></div>
     <button id="parkBtn" class="col" style="flex:1;gap:2px;min-width:0;background:none;border:0;text-align:left;padding:0" aria-label="Nota y temporizador de aparcamiento">
@@ -1395,7 +1398,7 @@ function viewAjustes() {
   <div class="pn pad col" style="gap:10px">
     <span class="k">Diagnóstico: cierre, puertas y ventanas</span>
     <p class="muted" style="margin:0">Si la app dice que el coche está abierto y no lo está, toca aquí con el coche cerrado y manda una captura (o el texto copiado) a quien te pasó la app.</p>
-    <div class="btns"><button class="btn sec" id="dbgLocks">Ver lo que manda Ford</button><button class="btn sec" id="dbgCopy" style="display:none">Copiar</button></div>
+    <div class="btns"><button class="btn sec" id="dbgLocks">Ver lo que manda Ford</button><button class="btn sec" id="dbgComms">Comunicación con el coche</button><button class="btn sec" id="dbgCopy" style="display:none">Copiar</button></div>
     <pre id="dbgOut" style="display:none;white-space:pre-wrap;word-break:break-all;font-size:11px;max-height:320px;overflow:auto;background:#0f1114;border-radius:10px;padding:10px;margin:0"></pre>
   </div>
   <div class="pn pad col" style="gap:12px">
@@ -1796,6 +1799,23 @@ function afterRender() {
       [30e3, 60e3, 120e3].forEach(ms => setTimeout(loadLive, ms));
     } catch (e) { error = e.message; render(); }
   };
+  const sendLock = async (lock) => {
+    try {
+      await api(lock ? '/api/lock' : '/api/unlock', { method: 'POST', body: '{}' });
+      lockMsg = `Orden de ${lock ? 'cerrar' : 'abrir'} enviada a las ${hm(Date.now())}. Esperando al coche…`; render();
+      [25e3, 50e3, 90e3, 150e3].forEach(ms => setTimeout(() => { lockMsg = ''; loadLive(); }, ms));
+    } catch (e) { lockMsg = ''; error = e.message; render(); }
+  };
+  const lb = $('#lockBtn'); if (lb) lb.onclick = () => { haptic(); lb.disabled = true; lb.textContent = 'Enviando…'; sendLock(true); };
+  const ub = $('#unlockBtn'); if (ub) ub.onclick = () => {
+    haptic();
+    if (ub.dataset.sure !== '1') { // abrir pide un segundo toque para confirmar
+      ub.dataset.sure = '1'; ub.textContent = '¿Abrir? Toca otra vez'; ub.style.color = C.bad;
+      setTimeout(() => { if (ub.isConnected && ub.dataset.sure === '1') { ub.dataset.sure = ''; ub.textContent = '🔓 Abrir'; ub.style.color = ''; } }, 5000);
+      return;
+    }
+    ub.disabled = true; ub.textContent = 'Enviando…'; sendLock(false);
+  };
   const db = $('#driveBtn'); if (db) db.onclick = () => { driveForced = true; renderDrive(); };
   bindSettings(); bindSheet();
 }
@@ -1832,6 +1852,19 @@ function bindSettings() {
       carCfg = r.car; localStorage.setItem('fst_car', JSON.stringify(carCfg));
       flash(r.paint && r.paint.hex ? `Color detectado: ${r.paint.name}` : r.paint && r.paint.name ? `Ford dice "${r.paint.name}", pero no sé qué color es: elígelo a mano` : 'Ford no da el color de tu coche: elígelo a mano');
     } catch (e) { cd.textContent = 'Detectar con Ford'; cd.disabled = false; flash(e.message); }
+  };
+  const dc = $('#dbgComms'); if (dc) dc.onclick = async () => {
+    const out = $('#dbgOut'); out.style.display = 'block'; out.textContent = 'Cargando…';
+    const NAMES = { statusRefreshCommand: 'Pedir estado', lockCommand: 'Cerrar', unlockCommand: 'Abrir', deviceWakeup: 'Despertar módem', configurationUpdate: 'Configuración', remoteStartCommand: 'Arranque remoto' };
+    const f = t => t ? new Date(t).toLocaleString('es-ES', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '—';
+    try {
+      const d = await api('/api/debug/comms');
+      out.textContent = `Módem: ${d.conn ? (/DISCONN/i.test(d.conn.state) ? 'desconectado / dormido' : 'conectado') + ' desde ' + f(d.conn.ts) : '—'}\n\n` +
+        `Lo que dice Ford de las últimas órdenes:\n${d.states.map(x => `· ${f(x.ts)}  ${NAMES[x.name] || x.name}: ${x.to}${x.msg ? '\n    ' + x.msg : ''}`).join('\n') || '—'}\n\n` +
+        `Peticiones de esta app:\n${d.requests.slice().reverse().map(x => `· ${f(x.ts)}  ${x.why} → HTTP ${x.http}`).join('\n') || '—'}`;
+      $('#dbgCopy').style.display = '';
+      $('#dbgCopy').onclick = async () => { const b = $('#dbgCopy'); try { await navigator.clipboard.writeText(out.textContent); b.textContent = 'Copiado ✓'; } catch (e) { b.textContent = 'No se ha podido copiar'; } };
+    } catch (e) { out.textContent = 'Error: ' + e.message + (/404/.test(e.message) ? ' (el servidor aún no tiene esta versión)' : ''); }
   };
   const dl = $('#dbgLocks'); if (dl) dl.onclick = async () => {
     const out = $('#dbgOut'); out.style.display = 'block'; out.textContent = 'Cargando…';
