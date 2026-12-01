@@ -67,7 +67,7 @@ const DEFAULT_MAINT = [
   ['Líquido de frenos', null, 24]
 ];
 
-export default {
+const APP = {
   async fetch(req, env, ctx) {
     if (req.method === 'OPTIONS') return cors(new Response(null, { status: 204 }));
     if (!env.APP_KEY) return json({ error: 'Falta el secret APP_KEY en el Worker' }, 500);
@@ -85,6 +85,16 @@ export default {
     let mt;
     try {
       await prepare(env);
+      // Varias consultas en una sola petición (la app la usa al abrirse: con poca cobertura carga mucho antes)
+      if (m === 'GET' && p === '/api/bundle') {
+        const paths = (url.searchParams.get('p') || '').split(',').filter(q => q.startsWith('/api/') && !q.startsWith('/api/bundle')).slice(0, 25);
+        const out = {};
+        await Promise.all(paths.map(async q => {
+          try { const r = await APP.fetch(new Request(new URL(q, req.url), { headers: req.headers }), env, ctx); out[q] = { s: r.status, j: await r.json() }; }
+          catch (e) { out[q] = { s: 500, j: { error: String(e.message || e) } }; }
+        }));
+        return json(out);
+      }
       if (m === 'GET' && p === '/api/live') return json(await getLive(env, ctx));
       if (m === 'GET' && p === '/api/history') return json(await getHistory(env, clampInt(url.searchParams.get('days'), 1, 365, 7)));
       if (m === 'GET' && p === '/api/battery') return json(await getBattery(env, clampInt(url.searchParams.get('days'), 3, 90, 14)));
@@ -135,7 +145,11 @@ export default {
       if (m === 'POST' && p === '/api/fuel/fav/alert') return json(await setFavAlert(env, await req.json()));
       if (m === 'POST' && p === '/api/ask') return json(await askCar(env, await req.json()));
       if (m === 'POST' && p === '/api/lock') return json(await fordLock(env, true));
-      if (m === 'POST' && p === '/api/unlock') return json(await fordLock(env, false));
+      if (m === 'POST' && p === '/api/expenses/read') return json(await readTicket(env, await req.json()));
+      if (m === 'GET' && p === '/api/notif-prefs') return json(await notifPrefs(env));
+      if (m === 'POST' && p === '/api/notif-prefs') return json(await setNotifPrefs(env, await req.json()));
+      if (m === 'POST' && p === '/api/unlock') { await checkPin(env, (await req.json().catch(() => ({}))).pin); return json(await fordLock(env, false)); }
+      if (m === 'POST' && p === '/api/unlock-pin') return json(await setPin(env, await req.json()));
       if (m === 'GET' && p === '/api/debug/comms') {
         // Lo más reciente que haya: la última respuesta de Ford guardada o el último dato con esta información
         let d = {};
@@ -208,6 +222,7 @@ export default {
     await daily(env, event.scheduledTime);
     try { await weeklyPush(env, event.scheduledTime); } catch (e) { console.error('semanal', e); }
     try { await outingPush(env); } catch (e) { console.error('escapada', e); }
+    try { await flushQuietQueue(env); } catch (e) { console.error('cola avisos', e); }
     try { // color del coche: se pregunta a Ford si aún no se sabe (como mucho cada 6 h)
       if (src(env) === 'ford') {
         const pr = await env.DB.prepare("SELECT v FROM kv WHERE k = 'paint'").first(), p0 = pr ? JSON.parse(pr.v) : null;
@@ -242,6 +257,7 @@ export default {
     try { await weeklyBackup(env, event.scheduledTime); } catch (e) { console.error('copia', e); }
   }
 };
+export default APP;
 
 // ---------- Fuente de datos ----------
 
@@ -487,6 +503,36 @@ function mapTelemetry(data) {
 
 // Pide al coche que se despierte y mande datos nuevos (como hace la app de Ford al abrirla).
 // Limitado a una vez cada 10 minutos para no gastar batería.
+// PIN para abrir el coche: aparte de la contraseña de la app (que va también en el atajo de Siri).
+// Se guarda solo su huella (SHA-256 con sal) y tras 5 fallos se bloquea 15 minutos.
+async function pinHash(salt, pin) {
+  const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(salt + ':' + pin));
+  return [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
+}
+async function hasPin(env) { return !!(await env.DB.prepare("SELECT 1 FROM kv WHERE k = 'unlock_pin'").first()); }
+async function checkPin(env, pin) {
+  const row = await env.DB.prepare("SELECT v FROM kv WHERE k = 'unlock_pin'").first();
+  if (!row) throw httpError('Para abrir el coche desde la app primero crea un PIN en Ajustes.', 403);
+  const fr = await env.DB.prepare("SELECT v FROM kv WHERE k = 'pin_fail'").first();
+  const fail = fr ? JSON.parse(fr.v) : { n: 0, until: 0 };
+  if (fail.until > Date.now()) throw httpError(`Demasiados intentos. Prueba otra vez en ${Math.ceil((fail.until - Date.now()) / 60e3)} min.`, 429);
+  const o = JSON.parse(row.v);
+  if (!pin || (await pinHash(o.salt, String(pin))) !== o.hash) {
+    const n = (fail.n || 0) + 1;
+    await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('pin_fail', ?)").bind(JSON.stringify({ n: n >= 5 ? 0 : n, until: n >= 5 ? Date.now() + 15 * 60e3 : 0 })).run();
+    throw httpError(n >= 5 ? 'PIN incorrecto. Bloqueado 15 minutos.' : `PIN incorrecto (quedan ${5 - n} intentos).`, 403);
+  }
+  await env.DB.prepare("DELETE FROM kv WHERE k = 'pin_fail'").run();
+}
+async function setPin(env, b) {
+  const pin = String(b.pin || '');
+  if (!/^\d{4,8}$/.test(pin)) throw httpError('El PIN tiene que ser de 4 a 8 números.', 400);
+  if (await hasPin(env)) await checkPin(env, b.old_pin);
+  const salt = crypto.randomUUID();
+  await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('unlock_pin', ?)").bind(JSON.stringify({ salt, hash: await pinHash(salt, pin), at: Date.now() })).run();
+  return { ok: true };
+}
+
 // Cerrar o abrir el coche a distancia (mismas órdenes que la app de Ford). Después se pide el estado para confirmarlo.
 async function fordLock(env, lock) {
   if (src(env) !== 'ford') throw httpError('Solo funciona con el coche real conectado.', 409);
@@ -613,7 +659,7 @@ async function fordStatus(env) {
 function mockCar(now) {
   const BASE = Date.UTC(2026, 9, 1);
   const DAY = 86400e3;
-  const local = now + 3600e3; // hora peninsular aprox.
+  const local = now + tzOff(now); // hora de España (verano o invierno)
   const days = Math.floor((local - BASE) / DAY);
   const minF = ((local - BASE) % DAY) / 60000;
   const trips = [[450, 20, 20], [960, 25, 25]]; // inicio (min), duración (min), km
@@ -913,7 +959,7 @@ async function ingest(env, car, st) {
   if (st.coldTyres) {
     const ct = st.coldTyres; delete st.coldTyres;
     const row = await env.DB.prepare("SELECT v FROM kv WHERE k = 'cold_tyres'").first();
-    const day = new Date(ct.ts + 3600e3).toISOString().slice(0, 10);
+    const day = new Date(ct.ts + tzOff(ct.ts)).toISOString().slice(0, 10);
     const hist = (row ? JSON.parse(row.v) : []).filter(h => h.d !== day);
     hist.push({ d: day, ts: ct.ts, fl: ct.fl, fr: ct.fr, rl: ct.rl, rr: ct.rr, src: 'arranque' });
     while (hist.length > 30) hist.shift();
@@ -932,7 +978,7 @@ function titleCase(t) { return String(t || '').toLowerCase().replace(/(^|[\s-])\
 
 // Revisión diaria a las 9:00: mantenimiento y batería.
 async function daily(env, when) {
-  const local = new Date(when + 3600e3);
+  const local = new Date(when + tzOff(when));
   if (local.getUTCHours() !== 9) return;
   const day = local.toISOString().slice(0, 10);
   const row = await env.DB.prepare("SELECT v FROM kv WHERE k = 'daily'").first();
@@ -1248,6 +1294,35 @@ async function updateRefuel(env, ts, body) {
 const PUMP_PROMPT = 'Esta foto es la pantalla de un surtidor de gasolina en España. Lee los tres números: importe total en euros, litros y precio por litro. ' +
   'Responde SOLO con JSON así: {"total": 58.18, "litres": 41.0, "price_l": 1.419}. Usa punto decimal. Si no ves un número, pon null.';
 
+// Tique o factura (taller, ITV, seguro, neumáticos…): la IA saca importe, fecha, tipo y concepto
+async function readTicket(env, body) {
+  const img = String(body.image || '');
+  if (!/^data:image\/(jpeg|png|webp);base64,/.test(img) || img.length > 4e6) throw httpError('La foto no es válida', 400);
+  if (!env.AI) throw httpError('El lector de fotos no está activo', 503);
+  const prompt = 'Es la foto de un tique, factura o recibo relacionado con un coche en España. Devuelve SOLO un JSON así: ' +
+    '{"total": importe total a pagar con IVA en euros (número), "date": "AAAA-MM-DD" (fecha del documento), "cat": una de ' + JSON.stringify(EXPENSE_CATS) +
+    ', "desc": concepto corto en español de 2 a 6 palabras (por ejemplo "Cambio de aceite y filtro", "ITV", "Seguro anual", "2 neumáticos delanteros"), "shop": nombre del negocio}. ' +
+    'Si algo no se ve, pon null. Usa punto decimal.';
+  let txt = null;
+  for (const model of ['@cf/meta/llama-4-scout-17b-16e-instruct', '@cf/google/gemma-4-26b-a4b-it']) {
+    try {
+      const out = await env.AI.run(model, { messages: [{ role: 'user', content: [{ type: 'text', text: prompt }, { type: 'image_url', image_url: { url: img } }] }], max_tokens: 300, temperature: 0 });
+      const r = out?.response ?? out?.choices?.[0]?.message?.content ?? out;
+      txt = typeof r === 'string' ? r : JSON.stringify(r);
+      if (/\{/.test(txt)) break;
+    } catch (e) { console.error('ai ' + model, e); }
+  }
+  if (!txt) throw httpError('No he podido leer la foto, prueba otra vez', 502);
+  const m = txt.match(/\{[\s\S]*\}/);
+  let v = {};
+  try { v = JSON.parse(m ? m[0] : '{}'); } catch (e) {}
+  const total = Number(String(v.total ?? '').replace(',', '.'));
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(String(v.date || '')) && Math.abs(Date.parse(v.date) - Date.now()) < 400 * 864e5 ? v.date : null;
+  const cat = EXPENSE_CATS.find(c => c.toLowerCase() === String(v.cat || '').toLowerCase()) || null;
+  const desc = String(v.desc || '').trim().slice(0, 60) || null, shop = String(v.shop || '').trim().slice(0, 40) || null;
+  return { total: total > 0 && total < 20000 ? round(total, 2) : null, date, cat, desc: desc && shop && !desc.includes(shop) ? `${desc} · ${titleCase(shop)}` : desc };
+}
+
 async function readPump(env, body) {
   const img = String(body.image || '');
   if (!/^data:image\/(jpeg|png|webp);base64,/.test(img) || img.length > 4e6) throw httpError('La foto no es válida', 400);
@@ -1447,7 +1522,7 @@ async function trackPrep(env) {
 async function carConfig(env) {
   const r = await env.DB.prepare("SELECT v FROM kv WHERE k = 'car_cfg'").first();
   const o = r ? JSON.parse(r.v) : {};
-  return { name: o.name || '', model: o.model || '', tank_l: o.tank_l || TANK_L, color: o.color || '', color_src: o.color_src || '', color_name: o.color_name || '' };
+  return { name: o.name || '', model: o.model || '', tank_l: o.tank_l || TANK_L, color: o.color || '', color_src: o.color_src || '', color_name: o.color_name || '', has_pin: await hasPin(env) };
 }
 async function setCarConfig(env, b) {
   const cur = await carConfig(env);
@@ -1475,7 +1550,8 @@ async function siriText(env) {
   else {
     const where = c.location ? placeAt(c.location.lat, c.location.lon, places) || await geoName(env, c.location.lat, c.location.lon) : null;
     const open = [...(c.doors_open || []), ...(c.windows_open || [])];
-    out.push(c.locked === false ? `Ojo: el coche está abierto${where ? ' en ' + where : ''}.` : `El coche está cerrado${where ? ' en ' + where : ''}.`);
+    const old = c.lock_ts && Date.now() - c.lock_ts > 3600e3 ? `, según el último dato de las ${hhmm(c.lock_ts)}` : '';
+    out.push(c.locked === false ? `Ojo: el coche está abierto${where ? ' en ' + where : ''}${old}.` : `El coche está cerrado${where ? ' en ' + where : ''}.`);
     if (open.length) out.push('Abierto: ' + open.join(', ') + '.');
   }
   if (c.fuel_pct != null) out.push(`Gasolina al ${Math.round(c.fuel_pct)} por ciento${c.range_km ? ', unos ' + c.range_km + ' kilómetros' : ''}.`);
@@ -1491,6 +1567,8 @@ async function siriText(env) {
     const a = await refuelAdvice(env).catch(() => null);
     if (a && a.short) out.push(a.short);
   }
+  try { const now = Date.now(), w = await weekStats(env, now - 7 * 86400e3, now, await priceFinder(env)); if (w.km >= 1) out.push(`Esta semana llevas ${Math.round(w.km)} kilómetros y unos ${fmt(w.eur, 0)} euros de gasolina.`); } catch (e) {}
+  try { const a = await anomalies(env, true); if (a.length) out.push('Ojo: ' + a[0].title.replace(/^\S+\s/, '').toLowerCase() + '.'); } catch (e) {}
   return out.join(' ');
 }
 
@@ -1510,7 +1588,7 @@ async function priceHistBackfill(env) {
   let day = null;
   for (let i = 1; i <= 90; i++) {
     if (waiting && i <= 2) continue;
-    const d = new Date(Date.now() + 3600e3 - i * 86400e3).toISOString().slice(0, 10);
+    const d = new Date(Date.now() + tzOff(Date.now()) - i * 86400e3).toISOString().slice(0, 10);
     if (!have.has(d) && !skip.has(f.id + d)) { day = d; break; }
   }
   if (!day) return;
@@ -1568,7 +1646,7 @@ async function refuelAdvice(env) {
   const l7 = hist.slice(-7).map(h => h[key]);
   const trend = l7.length >= 5 ? round((l7[l7.length - 1] - l7[0]) * 100, 1) : null;
   const diff = round((today - mean) * 100, 1); // céntimos sobre la media
-  const todayIdx = new Date(Date.now() + 3600e3).getUTCDay();
+  const todayIdx = new Date(Date.now() + tzOff(Date.now())).getUTCDay();
   let verdict, short;
   const min90 = Math.min(...hist.map(h => h[key]));
   const tr30 = round((today - last30[0]) * 100, 0);
@@ -1595,7 +1673,13 @@ async function aiText(env, messages, max = 400) {
   }
   return null;
 }
-const dEs = ts => new Date(ts + 3600e3).toISOString().slice(0, 16).replace('T', ' ');
+// Diferencia con UTC de la hora de España en ese momento (1 h en invierno, 2 h en verano)
+const TZF = new Intl.DateTimeFormat('en-US', { timeZone: 'Europe/Madrid', timeZoneName: 'shortOffset' });
+function tzOff(ts) {
+  try { const v = TZF.formatToParts(new Date(ts)).find(x => x.type === 'timeZoneName').value; const m = v.match(/GMT([+-]\d+)(?::(\d+))?/); return m ? (Number(m[1]) * 60 + (m[2] ? Math.sign(Number(m[1])) * Number(m[2]) : 0)) * 60e3 : 3600e3; }
+  catch (e) { return 3600e3; }
+}
+const dEs = ts => new Date(ts + tzOff(ts)).toISOString().slice(0, 16).replace('T', ' ');
 // Todo lo que sabe la app del coche, en texto compacto para la IA
 async function carContext(env) {
   const out = [], add = (t, f) => out.push('## ' + t + '\n' + f);
@@ -1610,7 +1694,7 @@ async function carContext(env) {
   });
   await safe('Lugares guardados', async () => (await getPlaces(env)).map(p => p.name).join(', '));
   await safe('Meses', async () => {
-    const now = new Date(Date.now() + 3600e3), ym = d => d.toISOString().slice(0, 7);
+    const now = new Date(Date.now() + tzOff(Date.now())), ym = d => d.toISOString().slice(0, 7);
     const ms = [];
     for (let i = 0; i < 3; i++) ms.push(await monthStats(env, ym(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - i, 1)))));
     return ms.map(m => `${m.label}: ${m.trips} trayectos, ${m.km} km, ${m.hours} h, ${m.l100 ?? '?'} l/100, gasolina repostada ${m.fuel_eur} € (${m.refuel_l} L), otros gastos ${m.other_eur} €, punta ${m.vmax ?? '?'} km/h, días circuito ${m.track}`).join('\n');
@@ -1708,7 +1792,7 @@ async function monthStats(env, ym) {
     l100: t.km > 50 ? round(t.l / t.km * 100, 1) : null, vmax: t.vmax, track: t.track || 0, refuels: r.n || 0, refuel_l: round(r.l || 0, 1), fuel_eur: round(r.eur || 0, 2), other_eur: round(e, 2) };
 }
 async function monthSummary(env, ym) {
-  const now = new Date(Date.now() + 3600e3);
+  const now = new Date(Date.now() + tzOff(Date.now()));
   ym = /^\d{4}-\d{2}$/.test(ym || '') ? ym : now.toISOString().slice(0, 7);
   const [y, m] = ym.split('-').map(Number);
   const prevYm = new Date(Date.UTC(y, m - 2, 1)).toISOString().slice(0, 7);
@@ -1826,7 +1910,7 @@ async function engineStats(env, days) {
   const allMax = await env.DB.prepare('SELECT MAX(max_rpm) r, MAX(max_oil) t FROM trips').first();
   const cruise = live.filter(p => p.spd >= 110 && p.spd <= 125);
   const total_s = trips.reduce((a, t) => a + (t.duration_s || 0), 0);
-  const month0 = new Date(Date.now() + 3600e3); month0.setUTCDate(1); month0.setUTCHours(0, 0, 0, 0);
+  const month0 = new Date(Date.now() + tzOff(Date.now())); month0.setUTCDate(1); month0.setUTCHours(0, 0, 0, 0);
   return {
     days, samples: live.length, trips: per.length, score, tips,
     rpm_bands: rpmBands, gears, gear_ratios: GEAR_KMH_PER_1000, gear_first: GEAR_FIRST, scatter, power,
@@ -2129,7 +2213,7 @@ async function tripSeries(env, t) {
   return { series, stats };
 }
 
-const hhmm = ts => new Date(ts + 3600e3).toISOString().slice(11, 16);
+const hhmm = ts => new Date(ts + tzOff(ts)).toISOString().slice(11, 16);
 
 // Precio por litro para un momento dado: último repostaje con precio antes de esa fecha,
 // si no el más reciente, si no la media de gasolineras cercanas, si no 1,70 €/L.
@@ -2192,7 +2276,7 @@ async function favPriceDaily(env) {
   if (!fav || fav.missing) return;
   const row = await env.DB.prepare("SELECT v FROM kv WHERE k = 'fav_prices'").first();
   const hist = row ? JSON.parse(row.v) : [];
-  const d = new Date(Date.now() + 3600e3).toISOString().slice(0, 10);
+  const d = new Date(Date.now() + tzOff(Date.now())).toISOString().slice(0, 10);
   if (!hist.length || hist[hist.length - 1].d !== d) hist.push({ d, p95: fav.p95 ?? null, p98: fav.p98 ?? null });
   while (hist.length > 180) hist.shift();
   await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('fav_prices', ?)").bind(JSON.stringify(hist)).run();
@@ -2332,7 +2416,7 @@ async function fordHealth(env, err) {
 // ---------- Copia de seguridad semanal (en un almacén aparte de la base de datos) ----------
 async function weeklyBackup(env, when) {
   if (!env.BACKUPS) return;
-  const local = new Date(when + 3600e3);
+  const local = new Date(when + tzOff(when));
   if (local.getUTCDay() !== 0 || local.getUTCHours() !== 4 || local.getUTCMinutes() !== 0) return; // domingos a las 4:00
   const data = JSON.stringify(await exportAll(env));
   const key = 'copia-' + local.toISOString().slice(0, 10);
@@ -2605,7 +2689,7 @@ function jamStats(ts) {
       // el primer y el último tramo suelen ser salir del aparcamiento: no cuentan como atasco
       stopS += Math.max(0, s - 60); n++;
     }
-    const d = new Date(t.start_ts + 3600e3), min = d.getUTCHours() * 60 + d.getUTCMinutes();
+    const d = new Date(t.start_ts + tzOff(t.start_ts)), min = d.getUTCHours() * 60 + d.getUTCMinutes();
     const k = Math.floor(min / 30) * 30;
     (slots[k] = slots[k] || []).push(t.duration_s);
   }
@@ -2724,7 +2808,7 @@ async function setTyreSet(env, b) {
       if (v && typeof v === 'object') { const z = { o: mm(v.o), c: mm(v.c), i: mm(v.i) }; return [z.o, z.c, z.i].some(x => x != null) ? z : null; }
       const x = mm(v); return x != null ? { o: null, c: x, i: null } : null;
     };
-    const m = { date: new Date(Date.now() + 3600e3).toISOString().slice(0, 10), km: await currentOdo(env) };
+    const m = { date: new Date(Date.now() + tzOff(Date.now())).toISOString().slice(0, 10), km: await currentOdo(env) };
     for (const k of ['fl', 'fr', 'rl', 'rr']) m[k] = zones(b.tread[k]);
     if (!['fl', 'fr', 'rl', 'rr'].some(k => m[k])) throw httpError('Pon al menos una medida en mm', 400);
     t.tread = [...(t.tread || []).filter(x => x.date !== m.date), m].slice(-20);
@@ -2809,7 +2893,10 @@ async function widget(env) {
     alerts: c.alerts || [], data_ts: c.data_ts || c.ts, circuit: c.circuit || null,
     lock_checking: !!c.lock_checking, lock_ts: c.lock_ts || null, conn: c.conn || null, last_lock_cmd: (c.cmd_states || []).find(x => /lock/i.test(x.name)) || null, windows_open: c.windows_open || [],
     engine_c: c.oil_c ?? c.coolant_c ?? null, oil_life_pct: c.oil_life_pct ?? null, battery_soc: c.battery_soc ?? null,
-    ignition: c.ignition, speed_kmh: c.speed_kmh || 0, next: await widgetNext(env)
+    name: CAR_LABEL === 'Tu coche' ? null : CAR_LABEL,
+    ignition: c.ignition, speed_kmh: c.speed_kmh || 0, next: await widgetNext(env),
+    week: await (async () => { try { const now = Date.now(), w = await weekStats(env, now - 7 * 86400e3, now, await priceFinder(env)); return { km: Math.round(w.km), eur: round(w.eur, 2) }; } catch (e) { return null; } })(),
+    odd: await (async () => { try { const a = await anomalies(env, true); return a.length ? a[0].title.replace(/^\S+\s/, '') : null; } catch (e) { return null; } })()
   };
 }
 
@@ -2845,7 +2932,7 @@ async function getTrack(env) {
 async function setTrack(env, b) {
   let until = null;
   if (b.until === 'midnight') {
-    const d = new Date(Date.now() + 3600e3);
+    const d = new Date(Date.now() + tzOff(Date.now()));
     d.setUTCHours(23, 59, 0, 0);
     until = d.getTime() - 3600e3;
   } else if (Number(b.hours) > 0 && Number(b.hours) <= 24) until = Date.now() + Number(b.hours) * 3600e3;
@@ -2963,7 +3050,7 @@ async function tripRecords(env) {
 // Presiones y frío: a las 20:00 mira la mínima de esta noche donde está aparcado y calcula cómo marcarán
 // las ruedas por la mañana (la presión baja ~0,1 bar cada 8-10 °C). Avisa solo si quedarán por debajo de las tuyas.
 async function coldPressureAlert(env, when) {
-  const local = new Date(when + 3600e3);
+  const local = new Date(when + tzOff(when));
   if (local.getUTCHours() !== 20) return;
   const day = local.toISOString().slice(0, 10);
   const sent = await env.DB.prepare("SELECT v FROM kv WHERE k = 'coldpress_sent'").first();
@@ -2996,7 +3083,7 @@ async function coldPressureAlert(env, when) {
 
 // Resumen semanal: domingo a las 21:00 (hora de España), comparado con la semana anterior
 async function weeklyPush(env, when) {
-  const local = new Date(when + 3600e3);
+  const local = new Date(when + tzOff(when));
   if (local.getUTCDay() !== 0 || local.getUTCHours() !== 21) return;
   const day = local.toISOString().slice(0, 10);
   const row = await env.DB.prepare("SELECT v FROM kv WHERE k = 'weekly_sent'").first();
@@ -3234,7 +3321,7 @@ async function oilRate(env) {
   const drop = a.o - b.o;
   return drop > 0 && b.km > a.km ? round((b.km - a.km) / drop, 0) : null;
 }
-function etaDate(days) { return days == null || !isFinite(days) ? null : new Date(Date.now() + days * 86400e3 + 3600e3).toISOString().slice(0, 10); }
+function etaDate(days) { return days == null || !isFinite(days) ? null : new Date(Date.now() + days * 86400e3 + tzOff(Date.now())).toISOString().slice(0, 10); }
 
 async function listMaint(env) {
   const odo = await currentOdo(env);
@@ -3285,7 +3372,7 @@ async function saveMaint(env, b) {
 
 async function doneMaint(env, id) {
   const odo = await currentOdo(env);
-  const today = new Date(Date.now() + 3600e3).toISOString().slice(0, 10);
+  const today = new Date(Date.now() + tzOff(Date.now())).toISOString().slice(0, 10);
   await env.DB.prepare('UPDATE maintenance SET last_km = ?, last_date = ? WHERE id = ?').bind(odo, today, id).run();
   return listMaint(env);
 }
@@ -3372,7 +3459,59 @@ async function subscribe(env, sub) {
   return { ok: true };
 }
 
+// ---------- Qué avisos quieres y cuándo ----------
+const NOTIF_CATS = {
+  seguridad: { label: 'Seguridad: coche movido, arrancado de noche o abierto', re: /^(moved|guard|unlocked|open)$/, urgent: true },
+  ruedas: { label: 'Ruedas: presión baja, pinchazo lento, frío', re: /^(tyre_|coldpress|anom-tyre|slow_)/ },
+  gasolina: { label: 'Gasolina: reserva, precios, repostajes y consumo', re: /^(fuel_low|fav_price|refuel|anom-fuel)/ },
+  bateria: { label: 'Batería', re: /^(batt_|anom-batt)/ },
+  taller: { label: 'Taller y vencimientos (ITV, seguro…)', re: /^(maint|deadline|warm|short_trips)/ },
+  resumenes: { label: 'Resúmenes: semana, mes, escapadas y circuito', re: /^(weekly|month|outing|circuit)/ },
+  aparcamiento: { label: 'Tiempo de aparcamiento', re: /^parking/ },
+  conexion: { label: 'Conexión con Ford', re: /^ford_down/ }
+};
+const notifCat = tag => Object.keys(NOTIF_CATS).find(k => NOTIF_CATS[k].re.test(String(tag || ''))) || null;
+async function notifPrefs(env) {
+  const r = await env.DB.prepare("SELECT v FROM kv WHERE k = 'notif_prefs'").first();
+  const o = r ? JSON.parse(r.v) : {};
+  return { off: Array.isArray(o.off) ? o.off : [], quiet: o.quiet || null, cats: Object.entries(NOTIF_CATS).map(([k, c]) => ({ k, label: c.label, urgent: !!c.urgent })) };
+}
+async function setNotifPrefs(env, b) {
+  const off = (Array.isArray(b.off) ? b.off : []).filter(k => NOTIF_CATS[k]);
+  const hhmmOk = x => /^\d{2}:\d{2}$/.test(String(x || ''));
+  const quiet = b.quiet && hhmmOk(b.quiet.from) && hhmmOk(b.quiet.to) && b.quiet.from !== b.quiet.to ? { from: b.quiet.from, to: b.quiet.to } : null;
+  await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('notif_prefs', ?)").bind(JSON.stringify({ off, quiet })).run();
+  return notifPrefs(env);
+}
+function inQuiet(q, ts = Date.now()) {
+  if (!q) return false;
+  const d = new Date(ts + tzOff(ts)), m = d.getUTCHours() * 60 + d.getUTCMinutes();
+  const a = +q.from.slice(0, 2) * 60 + +q.from.slice(3), b = +q.to.slice(0, 2) * 60 + +q.to.slice(3);
+  return a < b ? m >= a && m < b : m >= a || m < b;
+}
+// Lo que llegó en horas de "no molestar" se manda al terminar
+async function flushQuietQueue(env) {
+  const r = await env.DB.prepare("SELECT v FROM kv WHERE k = 'notif_queue'").first();
+  if (!r) return;
+  const pr = await notifPrefs(env);
+  if (inQuiet(pr.quiet)) return;
+  await env.DB.prepare("DELETE FROM kv WHERE k = 'notif_queue'").run();
+  for (const n of JSON.parse(r.v)) await sendPushAll(env, { ...n, _queued: true });
+}
+
 async function sendPushAll(env, note) {
+  if (note && note.tag !== 'test' && !note._queued) {
+    const pr = await notifPrefs(env), cat = notifCat(note.tag);
+    if (cat && pr.off.includes(cat)) return { sent: 0, skipped: 'off' };
+    if (inQuiet(pr.quiet) && !(cat && NOTIF_CATS[cat].urgent) && !note.urgent) {
+      const r = await env.DB.prepare("SELECT v FROM kv WHERE k = 'notif_queue'").first();
+      const q = (r ? JSON.parse(r.v) : []).filter(x => x.tag !== note.tag);
+      q.push(note);
+      await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('notif_queue', ?)").bind(JSON.stringify(q.slice(-10))).run();
+      return { sent: 0, queued: true };
+    }
+  }
+  if (note) delete note._queued;
   const { results } = await env.DB.prepare('SELECT endpoint, sub FROM push_subs').all();
   let sent = 0, failed = 0;
   for (const r of results) {
