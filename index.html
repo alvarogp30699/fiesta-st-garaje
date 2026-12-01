@@ -1323,7 +1323,9 @@ function viewAjustes() {
       <label for="cTank">Depósito (L)<input id="cTank" inputmode="numeric" value="${esc(String((carCfg && carCfg.tank_l) || 45))}"></label>
     </div>
     <label for="cModel">Modelo<input id="cModel" maxlength="40" placeholder="Fiesta ST · Mk8" value="${esc((carCfg && carCfg.model) || '')}"></label>
-    <div class="col" style="gap:6px"><span class="k">Color</span><div style="display:flex;flex-wrap:wrap;gap:10px">${CAR_COLORS.map(([h, n]) => `<label title="${n}" style="display:block;cursor:pointer">
+    <div class="col" style="gap:6px"><div class="row"><span class="k">Color</span><button type="button" id="cDetect" style="font-family:inherit;background:none;border:none;color:${C.ac};font-size:13px;padding:0">Detectar con Ford</button></div>
+      ${carCfg && carCfg.color_src === 'ford' ? `<span style="font-size:12px;color:#7d858f">Detectado por Ford${carCfg.color_name ? ': ' + esc(carCfg.color_name) : ''}</span>` : carCfg && carCfg.color_src === 'user' ? '<span style="font-size:12px;color:#7d858f">Elegido a mano</span>' : ''}
+      <div style="display:flex;flex-wrap:wrap;gap:10px">${CAR_COLORS.map(([h, n]) => `<label title="${n}" style="display:block;cursor:pointer">
       <input type="radio" name="cColor" value="${h}" ${((carCfg && carCfg.color) || '') === h ? 'checked' : ''} style="position:absolute;opacity:0;pointer-events:none" onchange="document.querySelectorAll('[data-sw]').forEach(e => e.style.outlineColor = 'transparent'); this.nextElementSibling.style.outlineColor = '${C.ac}'">
       <span data-sw style="display:block;width:30px;height:30px;border-radius:50%;background:${h};border:1px solid #444;outline:2px solid ${((carCfg && carCfg.color) || '') === h ? C.ac : 'transparent'};outline-offset:2px" aria-label="${n}"></span></label>`).join('')}</div></div>
     <button class="btn sec" type="submit">Guardar</button>
@@ -1793,6 +1795,14 @@ function bindSettings() {
     catch (e) { flash('No se ha podido guardar: ' + e.message); }
   };
   const cs = $('#copySiri'); if (cs) cs.onclick = async () => { try { await navigator.clipboard.writeText(cfg.url.replace(/\/+$/, '') + '/api/siri?k=' + encodeURIComponent(cfg.key)); flash('Dirección copiada (con tu contraseña: no la compartas)'); } catch (e) { flash('No se ha podido copiar'); } };
+  const cd = $('#cDetect'); if (cd) cd.onclick = async () => {
+    cd.textContent = 'Preguntando a Ford…'; cd.disabled = true;
+    try {
+      const r = await api('/api/car-color/detect', { method: 'POST', body: '{}' });
+      carCfg = r.car; localStorage.setItem('fst_car', JSON.stringify(carCfg));
+      flash(r.paint && r.paint.hex ? `Color detectado: ${r.paint.name}` : r.paint && r.paint.name ? `Ford dice "${r.paint.name}", pero no sé qué color es: elígelo a mano` : 'Ford no da el color de tu coche: elígelo a mano');
+    } catch (e) { cd.textContent = 'Detectar con Ford'; cd.disabled = false; flash(e.message); }
+  };
   const dl = $('#dbgLocks'); if (dl) dl.onclick = async () => {
     const out = $('#dbgOut'); out.style.display = 'block'; out.textContent = 'Cargando…';
     try {
