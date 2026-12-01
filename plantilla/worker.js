@@ -134,6 +134,14 @@ export default {
       if (m === 'GET' && p === '/api/fuel/fav/prices') return json(await favPrices(env));
       if (m === 'POST' && p === '/api/fuel/fav/alert') return json(await setFavAlert(env, await req.json()));
       if (m === 'POST' && p === '/api/ask') return json(await askCar(env, await req.json()));
+      if (m === 'POST' && p === '/api/lock') return json(await fordLock(env, true));
+      if (m === 'POST' && p === '/api/unlock') return json(await fordLock(env, false));
+      if (m === 'GET' && p === '/api/debug/comms') {
+        const row = await env.DB.prepare("SELECT ts, data FROM snapshots WHERE data LIKE '%cmd_states%' ORDER BY ts DESC LIMIT 1").first();
+        const d = row ? JSON.parse(row.data) : {};
+        const lg = await env.DB.prepare("SELECT v FROM kv WHERE k = 'refresh_log'").first();
+        return json({ conn: d.conn || null, states: d.cmd_states || [], requests: lg ? JSON.parse(lg.v) : [] });
+      }
       if (m === 'POST' && p === '/api/car-color/detect') { // vuelve a modo automático y lo pide a Ford
         const cur = await carConfig(env);
         await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('car_cfg', ?)").bind(JSON.stringify({ ...cur, color_src: '' })).run();
@@ -414,6 +422,12 @@ function mapTelemetry(data) {
     }
   } else if (lk && known(lk.value)) locked = isLocked(lk.value);
   // Lo que manda Ford tal cual sobre cierres, puertas y ventanas (para el diagnóstico de Ajustes)
+  // Comunicación con el coche: módem conectado o dormido, y las últimas órdenes (actualizar, cerrar, abrir, despertar)
+  const stt = data.states || {};
+  const conn = stt.deviceConnectivity && stt.deviceConnectivity.value ? { state: String(stt.deviceConnectivity.value.toState || ''), ts: Date.parse(stt.deviceConnectivity.timestamp) || null } : null;
+  const cmd_states = Object.entries(stt).filter(([k]) => k !== 'deviceConnectivity').map(([k, v]) => ({
+    name: k, ts: Date.parse(v && v.timestamp) || null, to: v && v.value ? String(v.value.toState || '') : '', msg: v && v.message ? String(v.message).slice(0, 120) : '' }))
+    .filter(x => x.ts).sort((a, b) => b.ts - a.ts);
   const lock_ts = (() => { const x = Array.isArray(lk) ? (lk.find(d => /ALL/.test(String(d.vehicleDoor || ''))) || lk[0]) : lk; const t = x && Date.parse(x.updateTime); return t || null; })();
   const raw_locks = { doorLockStatus: m.doorLockStatus ?? null, doorStatus: m.doorStatus ?? null, windowStatus: m.windowStatus ?? null, hoodStatus: m.hoodStatus ?? null, alarmStatus: m.alarmStatus ?? null };
   const pos = val('position');
@@ -442,6 +456,8 @@ function mapTelemetry(data) {
     tyres_low,
     locked,
     lock_ts,
+    conn,
+    cmd_states,
     doors_open,
     windows_open,
     raw_locks,
@@ -468,6 +484,33 @@ function mapTelemetry(data) {
 
 // Pide al coche que se despierte y mande datos nuevos (como hace la app de Ford al abrirla).
 // Limitado a una vez cada 10 minutos para no gastar batería.
+// Cerrar o abrir el coche a distancia (mismas órdenes que la app de Ford). Después se pide el estado para confirmarlo.
+async function fordLock(env, lock) {
+  if (src(env) !== 'ford') throw httpError('Solo funciona con el coche real conectado.', 409);
+  const f = await fordTokens(env);
+  let r, tried = [];
+  for (const type of lock ? ['lock', 'remoteLock'] : ['unlock', 'remoteUnlock']) {
+    r = await fetch(`${FORD.TMC}/v1/command/vehicles/${f.vin}/commands`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + f.tmc, 'content-type': 'application/json', 'user-agent': FORD.UA },
+      body: JSON.stringify({ properties: {}, tags: {}, type, wakeUp: true })
+    });
+    tried.push(type + ' ' + r.status);
+    if (r.ok || (r.status !== 400 && r.status !== 404 && r.status !== 422)) break;
+  }
+  try {
+    const lg = await env.DB.prepare("SELECT v FROM kv WHERE k = 'refresh_log'").first();
+    const a = lg ? JSON.parse(lg.v) : [];
+    a.push({ ts: Date.now(), http: r.status, why: lock ? 'cerrar' : 'abrir' });
+    await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('refresh_log', ?)").bind(JSON.stringify(a.slice(-12))).run();
+  } catch (e) {}
+  if (!r.ok) throw httpError(`Ford no ha aceptado la orden (${tried.join(', ')}).`, 502);
+  // Durante unos minutos se le pregunta a menudo para ver el resultado
+  const st = await loadState(env); st.pollUntil = Date.now() + 240e3; await stateStmt(env.DB, st).run();
+  await env.DB.prepare("DELETE FROM kv WHERE k = 'live_cache'").run();
+  return { ok: true, sent_at: Date.now() };
+}
+
 async function fordRefresh(env, opts = {}) {
   if (src(env) !== 'ford') return { ok: false, error: 'Solo funciona con el coche real conectado.' };
   const last = await env.DB.prepare("SELECT v FROM kv WHERE k = 'ford_refresh_at'").first();
@@ -2761,7 +2804,7 @@ async function widget(env) {
     range_km: c.range_km, fuel_pct: c.fuel_pct, locked: c.locked, doors_open: c.doors_open || [],
     tyres: c.tyres, tyres_low: c.tyres_low || [], battery_v: c.battery_v, battery_soc: c.battery_soc ?? null, odometer_km: c.odometer_km,
     alerts: c.alerts || [], data_ts: c.data_ts || c.ts, circuit: c.circuit || null,
-    lock_checking: !!c.lock_checking, lock_ts: c.lock_ts || null, windows_open: c.windows_open || [],
+    lock_checking: !!c.lock_checking, lock_ts: c.lock_ts || null, conn: c.conn || null, last_lock_cmd: (c.cmd_states || []).find(x => /lock/i.test(x.name)) || null, windows_open: c.windows_open || [],
     engine_c: c.oil_c ?? c.coolant_c ?? null, oil_life_pct: c.oil_life_pct ?? null, battery_soc: c.battery_soc ?? null,
     ignition: c.ignition, speed_kmh: c.speed_kmh || 0, next: await widgetNext(env)
   };
