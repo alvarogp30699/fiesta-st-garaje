@@ -10,7 +10,8 @@ const GAP_PARKED_S = 300;        // registro del histórico aparcado
 const GAP_DRIVING_S = 60;        // registro del histórico en marcha
 const POINT_GAP_S = 15;          // puntos del recorrido
 const UNLOCKED_GRACE_S = 480;    // margen antes de avisar de coche abierto (da tiempo a las comprobaciones tras aparcar)
-const PARK_CHECKS_S = [180, 360]; // tras apagar, se le pide el estado al coche a los 3 y 6 min para ver si lo has cerrado
+const PARK_CHECKS_S = [180, 360, 900, 1800]; // tras apagar, se le pide el estado al coche a los 3, 6, 15 y 30 min para ver si lo has cerrado
+// (algunos modelos, como el Focus, no mandan el cierre hasta que se les despierta otra vez)
 const TYRE_MIN = 2.2, BATT_MIN = 12.2, FUEL_MIN = 12, OIL_WARM = 80;
 const FUEL_API = 'https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/PreciosCarburantes/EstacionesTerrestres/FiltroProvincia/';
 const FUEL_FIELDS = { '95': 'Precio Gasolina 95 E5', '98': 'Precio Gasolina 98 E5' };
@@ -142,7 +143,9 @@ export default {
       if (m === 'GET' && p === '/api/debug/locks') {
         const row = await env.DB.prepare("SELECT ts, data FROM snapshots WHERE data LIKE '%raw_locks%' ORDER BY ts DESC LIMIT 1").first();
         const d = row ? JSON.parse(row.data) : {};
-        return json({ ts: row ? row.ts : null, locked: d.locked ?? null, doors_open: d.doors_open || [], windows_open: d.windows_open || [], raw: d.raw_locks || null });
+        const lg = await env.DB.prepare("SELECT v FROM kv WHERE k = 'refresh_log'").first();
+        return json({ ts: row ? row.ts : null, locked: d.locked ?? null, doors_open: d.doors_open || [], windows_open: d.windows_open || [],
+          lock_ts: d.lock_ts || null, refreshes: lg ? JSON.parse(lg.v) : [], raw: d.raw_locks || null });
       }
       if (m === 'GET' && p === '/api/anomalies') return json({ items: await anomalies(env, true) });
       if (m === 'GET' && p === '/api/outings') return json(await outings(env));
@@ -181,7 +184,7 @@ export default {
       if (!stp.parkChecks.length) stp.parkChecks = null;
       stp.pollUntil = Date.now() + 240e3; // preguntar cada minuto un rato para ver la respuesta
       await stateStmt(env.DB, stp).run();
-      try { await fordRefresh(env, { auto: true, every: 1, wake: true }); } catch (e) { console.error('parkcheck', e); }
+      try { await fordRefresh(env, { auto: true, every: 1, wake: true, why: 'comprobar cierre' }); } catch (e) { console.error('parkcheck', e); }
     }
     // En marcha el coche casi no manda nada por su cuenta: se le pide el estado cada 2 min, hasta 8 h por trayecto
     // (con el motor en marcha no gasta batería, y así el mapa de los viajes largos sale bien).
@@ -398,6 +401,7 @@ function mapTelemetry(data) {
     }
   } else if (lk && known(lk.value)) locked = isLocked(lk.value);
   // Lo que manda Ford tal cual sobre cierres, puertas y ventanas (para el diagnóstico de Ajustes)
+  const lock_ts = (() => { const x = Array.isArray(lk) ? (lk.find(d => /ALL/.test(String(d.vehicleDoor || ''))) || lk[0]) : lk; const t = x && Date.parse(x.updateTime); return t || null; })();
   const raw_locks = { doorLockStatus: m.doorLockStatus ?? null, doorStatus: m.doorStatus ?? null, windowStatus: m.windowStatus ?? null, hoodStatus: m.hoodStatus ?? null, alarmStatus: m.alarmStatus ?? null };
   const pos = val('position');
   const loc = pos && pos.location && pos.location.lat != null ? { lat: +pos.location.lat, lon: +pos.location.lon } : null;
@@ -424,6 +428,7 @@ function mapTelemetry(data) {
     tyre_ref,
     tyres_low,
     locked,
+    lock_ts,
     doors_open,
     windows_open,
     raw_locks,
@@ -462,6 +467,12 @@ async function fordRefresh(env, opts = {}) {
   });
   await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('ford_refresh_at', ?)").bind(String(Date.now())).run();
   await env.DB.prepare("DELETE FROM kv WHERE k = 'live_cache'").run();
+  try { // registro de las últimas peticiones (para el diagnóstico de Ajustes)
+    const lg = await env.DB.prepare("SELECT v FROM kv WHERE k = 'refresh_log'").first();
+    const a = lg ? JSON.parse(lg.v) : [];
+    a.push({ ts: Date.now(), http: r.status, why: opts.why || (opts.auto ? (opts.wake ? 'aparcado' : 'en marcha') : 'botón') });
+    await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('refresh_log', ?)").bind(JSON.stringify(a.slice(-12))).run();
+  } catch (e) {}
   if (!r.ok) return { ok: false, error: `Ford no ha aceptado la petición (HTTP ${r.status}).` };
   return { ok: true };
 }
@@ -2677,7 +2688,7 @@ async function widget(env) {
     range_km: c.range_km, fuel_pct: c.fuel_pct, locked: c.locked, doors_open: c.doors_open || [],
     tyres: c.tyres, tyres_low: c.tyres_low || [], battery_v: c.battery_v, battery_soc: c.battery_soc ?? null, odometer_km: c.odometer_km,
     alerts: c.alerts || [], data_ts: c.data_ts || c.ts, circuit: c.circuit || null,
-    lock_checking: !!c.lock_checking, windows_open: c.windows_open || [],
+    lock_checking: !!c.lock_checking, lock_ts: c.lock_ts || null, windows_open: c.windows_open || [],
     engine_c: c.oil_c ?? c.coolant_c ?? null, oil_life_pct: c.oil_life_pct ?? null, battery_soc: c.battery_soc ?? null,
     ignition: c.ignition, speed_kmh: c.speed_kmh || 0, next: await widgetNext(env)
   };
