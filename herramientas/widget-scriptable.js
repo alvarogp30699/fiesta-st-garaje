@@ -85,20 +85,27 @@ async function background(file) {
 w.url = 'https://alvarogp30699.github.io/fiesta-st-garaje/';
 w.refreshAfterDate = new Date(Date.now() + 15 * 60e3);
 
+// Nombre del coche (el que pusiste en Ajustes) y hora del dato de cierre si es viejo
+function carName(d) { return String((d && d.name) || 'Mi coche').toUpperCase(); }
+function lockAge(d) {
+  if (!d || !d.lock_ts || Date.now() - d.lock_ts < 3600e3) return '';
+  const t = new Date(d.lock_ts); return ' · ' + String(t.getHours()).padStart(2, '0') + ':' + String(t.getMinutes()).padStart(2, '0');
+}
+
 if (fam && fam.startsWith('accessory')) {
   // ---------- Pantalla de bloqueo (iOS pinta en un solo color) ----------
   const running = d && d.ignition && d.ignition !== 'off';
-  const lockTxt = !d ? '—' : running ? 'En marcha' : d.lock_checking ? 'Comprobando' : d.locked ? 'Cerrado' : 'ABIERTO';
+  const lockTxt = !d ? '—' : running ? 'En marcha' : d.lock_checking ? 'Comprobando' : d.locked ? 'Cerrado' : 'ABIERTO' + lockAge(d);
   if (fam === 'accessoryCircular') {
     const gauge = w.addStack(); gauge.layoutVertically(); gauge.centerAlignContent();
     w.addAccessoryWidgetBackground = true;
     const a = gauge.addStack(); a.addSpacer(); txt(a, d ? n0(d.fuel_pct) + '%' : '—', 16, Color.white(), 'bold', true); a.addSpacer();
     const b = gauge.addStack(); b.addSpacer(); txt(b, d ? (d.locked || running ? '⛽' : '🔓') : '', 11, Color.white()); b.addSpacer();
   } else if (fam === 'accessoryInline') {
-    txt(w, d ? `⛽ ${n0(d.fuel_pct)} % · ${n0(d.range_km)} km · ${lockTxt}` : 'Fiesta ST sin datos', 12, Color.white());
+    txt(w, d ? `⛽ ${n0(d.fuel_pct)} % · ${n0(d.range_km)} km · ${lockTxt}` : 'Coche sin datos', 12, Color.white());
   } else {
     // rectangular
-    const h = w.addStack(); txt(h, 'FIESTA ST', 11, Color.white(), 'bold', true); h.addSpacer(); txt(h, lockTxt, 11, Color.white(), 'bold');
+    const h = w.addStack(); txt(h, carName(d), 11, Color.white(), 'bold', true); h.addSpacer(); txt(h, lockTxt, 11, Color.white(), 'bold');
     txt(w, d ? `⛽ ${n0(d.fuel_pct)} % · ${n0(d.range_km)} km` : (err || 'Sin datos'), 14, Color.white(), 'bold', true);
     if (d) {
       const low = d.tyres_low || [];
@@ -108,17 +115,17 @@ if (fam && fam.startsWith('accessory')) {
   }
 } else if (!d) {
   w.setPadding(14, 14, 14, 14);
-  txt(w, 'FIESTA ST', 11, MU, 'bold', true);
+  txt(w, carName(d), 11, MU, 'bold', true);
   w.addSpacer(6);
   const t = txt(w, err || 'Sin datos', 13, BAD); t.lineLimit = 4;
 } else if (fam === 'small') {
   w.setPadding(14, 14, 14, 14);
-  txt(w, 'FIESTA ST', 11, MU, 'bold', true);
+  txt(w, carName(d), 11, MU, 'bold', true);
   w.addSpacer(4);
   txt(w, `${n0(d.range_km)} km`, 28, TX, 'bold', true);
   txt(w, `Depósito ${n0(d.fuel_pct)} %`, 12, (d.fuel_pct ?? 100) < 15 ? WA : MU);
   w.addSpacer(6);
-  txt(w, d.lock_checking ? '● Comprobando…' : d.locked ? '● Cerrado' : '● Abierto', 13, d.lock_checking ? MU : d.locked ? OK : WA, 'bold');
+  txt(w, d.lock_checking ? '● Comprobando…' : d.locked ? '● Cerrado' : '● Abierto' + lockAge(d), 13, d.lock_checking ? MU : d.locked ? OK : WA, 'bold');
   const low = d.tyres_low || [], t = d.tyres || {};
   for (const [a, b] of [['fl', 'fr'], ['rl', 'rr']]) {
     const row = w.addStack();
@@ -137,10 +144,10 @@ if (fam && fam.startsWith('accessory')) {
 
   // Cabecera
   const top = w.addStack(); top.centerAlignContent();
-  txt(top, 'FIESTA ST', 11, AC, 'bold', true);
+  txt(top, carName(d), 11, AC, 'bold', true);
   if (d.circuit) { top.addSpacer(6); txt(top, '🏁 ' + d.circuit, 11, AC, 'bold'); }
   top.addSpacer();
-  txt(top, running ? `● En marcha · ${n0(d.speed_kmh)} km/h` : d.lock_checking ? '● Comprobando cierre…' : d.locked ? '● Cerrado' : '● Abierto', 11, running ? AC : d.lock_checking ? MU : d.locked ? OK : WA, 'bold');
+  txt(top, running ? `● En marcha · ${n0(d.speed_kmh)} km/h` : d.lock_checking ? '● Comprobando cierre…' : d.locked ? '● Cerrado' : '● Abierto' + lockAge(d), 11, running ? AC : d.lock_checking ? MU : d.locked ? OK : WA, 'bold');
   w.addSpacer(8);
 
   const body = w.addStack(); body.layoutHorizontally();
@@ -193,7 +200,10 @@ if (fam && fam.startsWith('accessory')) {
   const alert = lowK ? `Rueda ${NAMES[lowK]} baja: ${f2((d.tyres || {})[lowK])} bar` + ((d.tyres_low || []).length > 1 ? ` (+${d.tyres_low.length - 1})` : '')
     : (d.alerts || [])[0];
   if (alert) txt(foot, '⚠︎ ' + alert, 11, WA, 'bold');
-  else if (d.next) txt(foot, '🔧 ' + d.next.text, 10, d.next.urgent ? WA : MU, 'medium');
+  else if (d.odd) txt(foot, '⚠︎ ' + d.odd, 11, WA, 'bold');
+  else if (d.next && d.next.urgent) txt(foot, '🔧 ' + d.next.text, 10, WA, 'medium');
+  else if (d.week && d.week.km >= 1) txt(foot, `⛽ Semana: ${n0(d.week.km)} km · ${f2(d.week.eur)} €`, 10, MU, 'medium');
+  else if (d.next) txt(foot, '🔧 ' + d.next.text, 10, MU, 'medium');
   foot.addSpacer();
   txt(foot, ago(d.data_ts), 10, MU, 'regular');
 }

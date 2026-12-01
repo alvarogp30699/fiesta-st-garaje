@@ -135,7 +135,7 @@ try { cfg = JSON.parse(localStorage.getItem('fst_cfg') || '{}'); } catch (e) {}
 cfg.fuel = cfg.fuel === '95' ? '95' : '98';
 const hashTab = location.hash.slice(1);
 let tab = !(cfg.url && cfg.key) ? 'ajustes' : TABS.includes(hashTab) ? hashTab : 'estado';
-let outings = null, outingDetail = null, lockMsg = '';
+let outings = null, outingDetail = null, lockMsg = '', notifP = null, LLC = null;
 let live = null, hist = null, battery = null, refuels = null, trips = null, records = null, tripDetail = null, maint = null, fuel = null, fuelErr = null;
 let error = null, notice = null, timer = null, sheet = null, loaded = {}, animate = true;
 let trackPrepData = null, prepTab = 'antes';
@@ -153,15 +153,51 @@ function haptic() { try { if (navigator.vibrate) navigator.vibrate(8); else hapE
 document.addEventListener('click', e => { if (e.target.closest('button, a.btn, a.li')) haptic(); }, true);
 
 // ---------- API ----------
-async function api(path, opts = {}) {
+// Las consultas que se lanzan a la vez se mandan juntas en una sola petición (/api/bundle) y lo que llega se guarda
+// en el móvil: sin cobertura, la app enseña lo último que sabía en vez de quedarse en blanco.
+let offlineSince = null, noBundle = false, bq = null;
+const NET_ERR = 'No se puede conectar con el servidor. Revisa la URL en Ajustes o tu conexión.';
+const cacheKey = p => 'fst_c:' + p;
+function cachePut(p, j) { try { const t = JSON.stringify({ at: Date.now(), j }); if (t.length < 400e3) localStorage.setItem(cacheKey(p), t); } catch (e) { /* lleno: no pasa nada */ } }
+function cacheGet(p) { try { const o = JSON.parse(localStorage.getItem(cacheKey(p)) || 'null'); return o; } catch (e) { return null; } }
+async function apiDirect(path, opts = {}) {
   const headers = { 'x-app-key': cfg.key };
   if (opts.body) headers['content-type'] = 'application/json';
   let r;
   try { r = await fetch(cfg.url.replace(/\/+$/, '') + path, { ...opts, headers }); }
-  catch (e) { throw new Error('No se puede conectar con el servidor. Revisa la URL en Ajustes o tu conexión.'); }
+  catch (e) { const err = new Error(NET_ERR); err.net = true; throw err; }
   const j = await r.json().catch(() => ({ error: 'El servidor no ha devuelto datos válidos' }));
-  if (!r.ok) throw new Error(j.error || 'Error ' + r.status);
+  if (!r.ok) { const err = new Error(j.error || 'Error ' + r.status); err.status = r.status; throw err; }
   return j;
+}
+function fromCache(path, e) {
+  const c = e && e.net ? cacheGet(path) : null;
+  if (!c) throw e;
+  offlineSince = offlineSince ? Math.min(offlineSince, c.at) : c.at;
+  return c.j;
+}
+async function flushBundle() {
+  const q = bq; bq = null;
+  const one = x => apiDirect(x.path).then(j => { offlineSince = null; cachePut(x.path, j); x.res(j); }).catch(e => { try { x.res(fromCache(x.path, e)); } catch (e2) { x.rej(e2); } });
+  if (q.length === 1 || noBundle) { q.forEach(one); return; }
+  let b;
+  try { b = await apiDirect('/api/bundle?p=' + encodeURIComponent(q.map(x => x.path).join(','))); }
+  catch (e) {
+    if (e.status === 404) { noBundle = true; q.forEach(one); return; } // servidor antiguo: una a una
+    q.forEach(x => { try { x.res(fromCache(x.path, e)); } catch (e2) { x.rej(e2); } });
+    return;
+  }
+  offlineSince = null;
+  for (const x of q) {
+    const r = b[x.path];
+    if (!r) { one(x); continue; }
+    if (r.s >= 400) x.rej(new Error((r.j && r.j.error) || 'Error ' + r.s));
+    else { cachePut(x.path, r.j); x.res(r.j); }
+  }
+}
+async function api(path, opts = {}) {
+  if ((opts.method && opts.method !== 'GET') || opts.body) return apiDirect(path, opts);
+  return new Promise((res, rej) => { if (!bq) { bq = []; setTimeout(flushBundle, 0); } bq.push({ path, res, rej }); });
 }
 
 async function loadLive() {
@@ -182,6 +218,7 @@ async function loadFor(t, force) {
   if (t === 'estado') add('parking', 30e3, async () => { parking = await api('/api/parking'); });
   if (t === 'ajustes') add('guard', 30e3, async () => { guard = await api('/api/guard'); });
   if (t === 'ajustes') add('tyres', 300e3, async () => { tyrePrefs = await api('/api/tyres'); });
+  if (t === 'ajustes') add('notif', 300e3, async () => { notifP = await api('/api/notif-prefs').catch(() => null); });
   if (t === 'ajustes') add('fordst', 60e3, async () => { [fordSt, backups] = await Promise.all([api('/api/ford/status'), api('/api/backups').catch(() => ({ backups: [] }))]); });
   if (t === 'estado' || t === 'motor') add('battery', 300e3, async () => { battery = await api('/api/battery'); });
   if (t === 'taller') { add('tyreset', 60e3, async () => { tyreSet = await api('/api/tyreset'); }); add('deadlines', 60e3, async () => { deadlines = (await api('/api/deadlines')).items; }); }
@@ -468,8 +505,9 @@ function viewEstado(c) {
     <div class="pn col" style="padding:12px;gap:6px;border-radius:12px"><span class="k">Batería</span><span class="m" style="font-size:20px;font-weight:700">${c.battery_v != null ? nf(c.battery_v, 1) + ' V' : c.battery_soc != null ? nf(c.battery_soc) + ' %' : '—'}</span><span style="font-size:11px;color:${bCol}">${bTxt}${c.battery_soc != null && c.battery_v != null ? ' · ' + nf(c.battery_soc) + ' %' : ''}${battery && battery.status === 'bajando' ? ' · bajando' : ''}</span></div>
     <div class="pn col" style="padding:12px;gap:6px;border-radius:12px"><span class="k">Puertas</span><span class="m" style="font-size:20px;font-weight:700;color:${c.lock_checking ? C.wa : open.length ? C.bad : C.ok}">${c.lock_checking ? '…' : open.length ? 'ABIERTO' : 'OK'}</span>${c.lock_checking ? `<span style="font-size:11px;color:${C.wa}">Recién aparcado: comprobando</span>` : open.length ? `<span style="font-size:11px;color:${C.bad}">${esc(open.join(', '))}</span>` : ''}</div>
   </div>
+  ${(LLC = c.last_lock_cmd || (c.cmd_states || []).find(x => /lock/i.test(x.name)) || null, '')}
   ${live && live.source === 'ford' && c.ignition === 'off' ? `<div class="pn pad col" style="gap:10px">
-    <div class="col" style="gap:2px;min-width:0"><span class="k">Cierre a distancia</span><span style="font-size:13px;color:#7d858f">${lockMsg ? esc(lockMsg) : c.last_lock_cmd && Date.now() - c.last_lock_cmd.ts < 86400e3 ? `Última orden: ${/unlock/i.test(c.last_lock_cmd.name) ? 'abrir' : 'cerrar'} a las ${hm(c.last_lock_cmd.ts)} · ${/success/i.test(c.last_lock_cmd.to) ? 'hecho ✓' : /fail|error|timeout/i.test(c.last_lock_cmd.to) ? 'no se pudo' : 'en curso'}` : 'El coche tarda unos 20-40 s en responder.'}</span></div>
+    <div class="col" style="gap:2px;min-width:0"><span class="k">Cierre a distancia</span><span style="font-size:13px;color:#7d858f">${lockMsg ? esc(lockMsg) : LLC && Date.now() - LLC.ts < 86400e3 ? `Última orden: ${/unlock/i.test(LLC.name) ? 'abrir' : 'cerrar'} a las ${hm(LLC.ts)} · ${/success/i.test(LLC.to) ? 'hecho ✓' : /fail|error|timeout/i.test(LLC.to) ? 'no se pudo' : 'en curso'}` : 'El coche tarda unos 20-40 s en responder.'}</span></div>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px"><button class="btn sec" id="lockBtn" style="min-height:44px">🔒 Cerrar</button><button class="btn sec" id="unlockBtn" style="min-height:44px">🔓 Abrir</button></div></div>` : ''}
   ${loc ? `<div class="pn" style="padding:10px;display:flex;align-items:center;gap:12px">
     <div id="parkMapHost" class="mini"></div>
@@ -1395,6 +1433,23 @@ function viewAjustes() {
     3. Añade <b>Leer texto</b> debajo.<br>
     4. Ponle de nombre <b>Cómo está el coche</b>. Di "Oye Siri, cómo está el coche".</p></details>
   </div>
+  ${notifP ? `<form class="pn pad col" id="notifForm" style="gap:10px">
+    <span class="k">Qué avisos quieres</span>
+    ${notifP.cats.map(c => `<label style="display:flex;flex-direction:row;align-items:center;justify-content:flex-start;gap:12px;font:400 15px var(--body);text-align:left;text-transform:none;letter-spacing:0;color:var(--tx)">
+      <input type="checkbox" name="nc" value="${c.k}" ${notifP.off.includes(c.k) ? '' : 'checked'} style="width:20px;height:20px;accent-color:${C.ac};flex:none"> <span>${esc(c.label)}</span></label>`).join('')}
+    <label style="display:flex;flex-direction:row;align-items:center;justify-content:flex-start;gap:12px;font:400 15px var(--body);text-align:left;text-transform:none;letter-spacing:0;color:var(--tx);margin-top:6px">
+      <input type="checkbox" id="nqOn" ${notifP.quiet ? 'checked' : ''} style="width:20px;height:20px;accent-color:${C.ac};flex:none"> <span>No molestar de noche</span></label>
+    <div class="g2"><label for="nqFrom">Desde<input id="nqFrom" type="time" value="${notifP.quiet ? notifP.quiet.from : '23:00'}"></label><label for="nqTo">Hasta<input id="nqTo" type="time" value="${notifP.quiet ? notifP.quiet.to : '08:00'}"></label></div>
+    <p class="muted" style="margin:0;font-size:12px">En esas horas los avisos se guardan y te llegan al terminar, menos los de seguridad (coche movido, arrancado o abierto), que llegan siempre.</p>
+    <button class="btn sec" type="submit">Guardar avisos</button>
+  </form>` : ''}
+  <form class="pn pad col" id="pinForm" style="gap:10px" autocomplete="off">
+    <span class="k">PIN para abrir el coche</span>
+    <p class="muted" style="margin:0">${carCfg && carCfg.has_pin ? 'Ya tienes PIN. Para cambiarlo, escribe el actual y el nuevo.' : 'Para abrir el coche desde la app hace falta un PIN propio (4 a 8 números), distinto de la contraseña de la app, que también va en el atajo de Siri. Cerrar no lo pide.'}</p>
+    <div class="g2">${carCfg && carCfg.has_pin ? '<label for="pinOld">PIN actual<input id="pinOld" type="password" inputmode="numeric" maxlength="8"></label>' : ''}
+      <label for="pinNew">${carCfg && carCfg.has_pin ? 'PIN nuevo' : 'PIN'}<input id="pinNew" type="password" inputmode="numeric" maxlength="8"></label></div>
+    <button class="btn sec" type="submit">${carCfg && carCfg.has_pin ? 'Cambiar PIN' : 'Guardar PIN'}</button>
+  </form>
   <div class="pn pad col" style="gap:10px">
     <span class="k">Diagnóstico: cierre, puertas y ventanas</span>
     <p class="muted" style="margin:0">Si la app dice que el coche está abierto y no lo está, toca aquí con el coche cerrado y manda una captura (o el texto copiado) a quien te pasó la app.</p>
@@ -1488,6 +1543,15 @@ function sheetHtml() {
       <div class="btns"><button class="btn sec" type="button" data-close>Cerrar</button><button class="btn" type="submit">Guardar nota</button></div>
     </form>`;
   }
+  if (sheet.type === 'pin') {
+    return `<form class="sheet" id="sheetForm" autocomplete="off">
+      <span class="k">Abrir el coche</span>
+      <p class="muted" style="margin:0">Escribe tu PIN. El coche tarda unos 20-40 s en abrirse.</p>
+      <input id="pinIn" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="8" placeholder="PIN" style="font-size:22px;letter-spacing:.3em;text-align:center">
+      ${sheet.err ? `<p style="margin:0;color:${C.bad};font-size:14px">${esc(sheet.err)}</p>` : ''}
+      <div class="btns"><button class="btn" type="submit" style="background:${C.bad};color:#fff">🔓 Abrir</button><button class="btn sec" type="button" data-close>Cancelar</button></div>
+    </form>`;
+  }
   if (sheet.type === 'ask') {
     const fmtA = t => esc(t).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/\n/g, '<br>');
     const log = askMsgs.map(m => `<div style="align-self:${m.role === 'user' ? 'flex-end' : 'flex-start'};max-width:88%;padding:10px 12px;border-radius:14px;font-size:15px;line-height:1.4;
@@ -1561,6 +1625,8 @@ function sheetHtml() {
     const x = sheet.item || {};
     return `<form class="sheet" id="sheetForm">
       <span class="k">${x.id ? 'Editar gasto' : 'Nuevo gasto'}</span>
+      <label class="btn sec" for="expFile" style="width:100%">${sheet.reading ? 'Leyendo la foto…' : '📸 Rellenar con la foto del tique'}</label>
+      ${sheet.readErr ? `<p style="margin:0;color:${C.wa};font-size:13px">${esc(sheet.readErr)}</p>` : sheet.readOk ? `<p style="margin:0;color:${C.ok};font-size:13px">Rellenado con la foto. Revisa que esté bien antes de guardar.</p>` : ''}
       <label for="xCat">Tipo<select id="xCat" style="font:16px var(--body);background:#0b0d10;color:var(--tx);border:1px solid var(--ln);border-radius:10px;padding:12px">${(expenses ? expenses.cats : ['Otros']).map(c => `<option${c === (x.cat || 'Taller') ? ' selected' : ''}>${c}</option>`).join('')}</select></label>
       <label for="xDesc">Concepto<input id="xDesc" value="${esc(x.desc || '')}" placeholder="Cambio de aceite y filtro"></label>
       <div class="g2"><label for="xEur">Importe (€)<input id="xEur" inputmode="decimal" value="${x.eur != null ? nf(x.eur, 2) : ''}" placeholder="120,00"></label>
@@ -1642,6 +1708,7 @@ function render() {
   if ((tripDetail || outingDetail) && tab === 'viajes') html += `<button class="btn sec" id="backTrips" style="align-self:flex-start;min-height:40px">← ${tripDetail && outingDetail ? 'Escapada' : 'Trayectos'}</button>`;
   if (notice) html += `<div class="okmsg">${esc(notice)}</div>`;
   if (error) html += `<div class="err">${esc(error)}</div>`;
+  if (offlineSince && !error) html += `<div class="alert" style="background:#1a1e23;color:#c9ced4;border-color:#2a2f36">📡 Sin conexión con el servidor · enseñando lo último que había (${dayLabel(offlineSince).toLowerCase()} ${hm(offlineSince)})</div>`;
   const wait = '<div class="pn pad"><p class="muted">Conectando con el coche…</p></div>';
   if (tab === 'ajustes') html += viewAjustes();
   else if (tab === 'estado') html += live ? viewEstado(live) : error ? '' : wait;
@@ -1799,9 +1866,9 @@ function afterRender() {
       [30e3, 60e3, 120e3].forEach(ms => setTimeout(loadLive, ms));
     } catch (e) { error = e.message; render(); }
   };
-  const sendLock = async (lock) => {
+  const sendLock = async (lock, pin) => {
     try {
-      await api(lock ? '/api/lock' : '/api/unlock', { method: 'POST', body: '{}' });
+      await api(lock ? '/api/lock' : '/api/unlock', { method: 'POST', body: JSON.stringify(lock ? {} : { pin }) });
       lockMsg = `Orden de ${lock ? 'cerrar' : 'abrir'} enviada a las ${hm(Date.now())}. Esperando al coche…`; render();
       [25e3, 50e3, 90e3, 150e3].forEach(ms => setTimeout(() => { lockMsg = ''; loadLive(); }, ms));
     } catch (e) { lockMsg = ''; error = e.message; render(); }
@@ -1814,7 +1881,8 @@ function afterRender() {
       setTimeout(() => { if (ub.isConnected && ub.dataset.sure === '1') { ub.dataset.sure = ''; ub.textContent = '🔓 Abrir'; ub.style.color = ''; } }, 5000);
       return;
     }
-    ub.disabled = true; ub.textContent = 'Enviando…'; sendLock(false);
+    if (!carCfg || !carCfg.has_pin) { flash('Para abrir el coche desde la app, crea antes un PIN en Ajustes.'); go('ajustes'); return; }
+    sheet = { type: 'pin' }; render(); setTimeout(() => { const i = $('#pinIn'); if (i) i.focus(); }, 80);
   };
   const db = $('#driveBtn'); if (db) db.onclick = () => { driveForced = true; renderDrive(); };
   bindSettings(); bindSheet();
@@ -1852,6 +1920,22 @@ function bindSettings() {
       carCfg = r.car; localStorage.setItem('fst_car', JSON.stringify(carCfg));
       flash(r.paint && r.paint.hex ? `Color detectado: ${r.paint.name}` : r.paint && r.paint.name ? `Ford dice "${r.paint.name}", pero no sé qué color es: elígelo a mano` : 'Ford no da el color de tu coche: elígelo a mano');
     } catch (e) { cd.textContent = 'Detectar con Ford'; cd.disabled = false; flash(e.message); }
+  };
+  const nf2 = $('#notifForm'); if (nf2) nf2.onsubmit = async e => {
+    e.preventDefault();
+    const off = notifP.cats.map(c => c.k).filter(k => !document.querySelector(`input[name="nc"][value="${k}"]`).checked);
+    try {
+      notifP = await api('/api/notif-prefs', { method: 'POST', body: JSON.stringify({ off, quiet: $('#nqOn').checked ? { from: $('#nqFrom').value, to: $('#nqTo').value } : null }) });
+      flash('Avisos guardados');
+    } catch (e2) { flash(e2.message); }
+  };
+  const pf = $('#pinForm'); if (pf) pf.onsubmit = async e => {
+    e.preventDefault();
+    try {
+      await api('/api/unlock-pin', { method: 'POST', body: JSON.stringify({ pin: $('#pinNew').value.trim(), old_pin: $('#pinOld') ? $('#pinOld').value.trim() : undefined }) });
+      carCfg = Object.assign({}, carCfg, { has_pin: true }); try { localStorage.setItem('fst_car', JSON.stringify(carCfg)); } catch (e2) {}
+      flash('PIN guardado');
+    } catch (e2) { flash(e2.message); }
   };
   const dc = $('#dbgComms'); if (dc) dc.onclick = async () => {
     const out = $('#dbgOut'); out.style.display = 'block'; out.textContent = 'Cargando…';
@@ -1936,6 +2020,27 @@ const pumpFile = (() => {
   i.addEventListener('change', () => { pumpChosen(i); });
   return i;
 })();
+// Foto de un tique de taller, ITV, seguro…: la IA rellena el gasto
+const expFile = (() => {
+  const i = document.createElement('input'); i.type = 'file'; i.accept = 'image/*'; i.id = 'expFile'; i.className = 'pumpIn';
+  document.body.appendChild(i);
+  i.addEventListener('change', async () => {
+    const f = i.files && i.files[0]; i.value = '';
+    if (!f || !sheet || sheet.type !== 'expense') return;
+    // Lo ya escrito no se pierde
+    const keep = { ...(sheet.item || {}), cat: $('#xCat') ? $('#xCat').value : undefined, desc: $('#xDesc') ? $('#xDesc').value : undefined, eur: $('#xEur') && $('#xEur').value ? num($('#xEur').value) : undefined, date: $('#xDate') ? $('#xDate').value : undefined };
+    sheet.item = keep; sheet.reading = true; sheet.readErr = null; sheet.readOk = false; render();
+    try {
+      const img = await shrinkImage(f, 1600);
+      const r = await api('/api/expenses/read', { method: 'POST', body: JSON.stringify({ image: img }) });
+      if (!sheet || sheet.type !== 'expense') return;
+      sheet.item = { ...sheet.item, ...(r.cat ? { cat: r.cat } : {}), ...(r.desc ? { desc: r.desc } : {}), ...(r.total ? { eur: r.total } : {}), ...(r.date ? { date: r.date } : {}) };
+      sheet.readOk = !!(r.total || r.desc); sheet.readErr = sheet.readOk ? null : 'No he sabido leer el tique. Rellénalo a mano.';
+    } catch (e) { if (sheet) sheet.readErr = e.message; }
+    if (sheet) { sheet.reading = false; render(); }
+  });
+  return i;
+})();
 async function pumpChosen(inp) {
   const f = inp.files && inp.files[0]; if (!f) return;
   const ts = pumpTs; inp.value = '';
@@ -1997,6 +2102,15 @@ function bindSheet() {
     e.preventDefault();
     if (sheet.type === 'shareimg') { shareBlob(sheet.blob, sheet.name, 'Trayecto'); return; } // justo tras el toque, como exige iOS
     if (sheet.type === 'ask') { askSend($('#askQ').value); return; }
+    if (sheet.type === 'pin') {
+      const pin = $('#pinIn').value.trim();
+      try {
+        await api('/api/unlock', { method: 'POST', body: JSON.stringify({ pin }) });
+        sheet = null; lockMsg = `Orden de abrir enviada a las ${hm(Date.now())}. Esperando al coche…`; render();
+        [25e3, 50e3, 90e3, 150e3].forEach(ms => setTimeout(() => { lockMsg = ''; loadLive(); }, ms));
+      } catch (e2) { sheet.err = e2.message; render(); const i = $('#pinIn'); if (i) i.focus(); }
+      return;
+    }
     const btn = form.querySelector('[type=submit]'); btn.disabled = true;
     try {
       if (sheet.type === 'donecost') {
