@@ -206,6 +206,19 @@ export default {
     try { await coldPressureAlert(env, event.scheduledTime); } catch (e) { console.error('presiones frío', e); }
     try { await geoBackfill(env); } catch (e) { console.error('geo', e); }
     try { await elevBackfill(env); } catch (e) { console.error('elev', e); }
+    try { // al cerrar cada trayecto (y con su desnivel ya calculado), se reparte de nuevo el depósito en curso
+      const lt = await env.DB.prepare("SELECT MAX(id) id FROM trips WHERE elev IS NOT NULL OR end_ts < ?").bind(Date.now() - 900e3).first();
+      const sm = await env.DB.prepare("SELECT v FROM kv WHERE k = 'smooth_last'").first();
+      if (lt && lt.id && (!sm || Number(sm.v) !== lt.id)) {
+        await smoothOpenTank(env);
+        await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('smooth_last', ?)").bind(String(lt.id)).run();
+        if (!(await env.DB.prepare("SELECT 1 FROM kv WHERE k = 'recon_v2'").first())) { // depósitos cerrados con el reparto nuevo
+          const { results } = await env.DB.prepare('SELECT ts FROM refuels WHERE fuel_after >= 97 ORDER BY ts').all();
+          for (const x of results) await reconcileTank(env, x.ts);
+          await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('recon_v2', '1')").run();
+        }
+      }
+    } catch (e) { console.error('reparto', e); }
     try { // una sola vez: repartir los litros reales en los depósitos ya cerrados
       if (!(await env.DB.prepare("SELECT 1 FROM kv WHERE k = 'recon_v1'").first())) {
         const { results } = await env.DB.prepare('SELECT ts FROM refuels WHERE fuel_after >= 97 ORDER BY ts').all();
@@ -1268,16 +1281,56 @@ async function stationAt(env, ts) {
 // Al cerrar un depósito lleno-a-lleno se reparten los litros REALES entre sus trayectos.
 // El aforador da saltos (cuestas, tramo de arriba no lineal), así que su lectura solo sirve de peso,
 // acotada entre el 60 % y el 160 % del consumo medio del depósito. Repetirlo da el mismo resultado.
+// Cuánto "pesa" cada trayecto al repartir los litros. En los cortos el aforador no sirve: la cuesta del sitio donde
+// aparcas mueve la gasolina del depósito y un trayecto de 9 km puede salir a 3 o a 13 l/100 según dónde dejes el coche.
+// Por eso los de menos de 40 km se estiman con un modelo (velocidad media, arranque en frío y cuestas) y solo los
+// largos y los de circuito usan lo que marcó el aforador.
+async function fuelWeights(env, tr, avg) {
+  const prevEnd = {};
+  const { results: pe } = await env.DB.prepare('SELECT id, start_ts, (SELECT MAX(end_ts) FROM trips t2 WHERE t2.end_ts <= trips.start_ts) pe FROM trips WHERE id IN (' + tr.map(t => t.id).join(',') + ')').all();
+  for (const x of pe) prevEnd[x.id] = x.pe;
+  return tr.map(t => {
+    if (t.track || t.km >= 40) { const g = t.fuel_used_l > 0 ? t.fuel_used_l / t.km * 100 : avg; return t.km * Math.min(avg * 1.6, Math.max(avg * 0.6, g)); }
+    const v = t.avg_speed || 40;
+    const f = v < 25 ? 1.35 : v < 45 ? 1.12 : v < 80 ? 0.95 : v < 110 ? 1.0 : 1.15;   // ciudad lenta gasta más; carretera tranquila, menos
+    let kmEq = t.km * f;
+    if (!prevEnd[t.id] || t.start_ts - prevEnd[t.id] > 2 * 3600e3) kmEq += 1.5;      // arranque en frío: unos 0,1 L más
+    try { const e = t.elev ? JSON.parse(t.elev) : null; if (e && !e.none) kmEq += (e.up - 0.5 * e.down) / 100 * 1.5; } catch (e) {} // subir cuesta gasta
+    return Math.max(t.km * 0.4, kmEq) * avg;
+  });
+}
+// Depósito sin cerrar: lo gastado desde que llenaste (por el aforador, que en total sí es fiable) se reparte igual
+async function smoothOpenTank(env) {
+  const r = await env.DB.prepare('SELECT * FROM refuels WHERE fuel_after >= 97 ORDER BY ts DESC LIMIT 1').first();
+  if (!r) return null;
+  const { results: tr } = await env.DB.prepare('SELECT id, km, fuel_used_l, start_ts, end_ts, avg_speed, elev, track FROM trips WHERE start_odo >= ? AND km > 0 ORDER BY start_ts').bind(r.odometer).all();
+  if (!tr.length) return null;
+  const snap = await env.DB.prepare("SELECT fuel_pct FROM snapshots WHERE fuel_pct IS NOT NULL ORDER BY ts DESC LIMIT 1").first();
+  const ffr = await env.DB.prepare("SELECT v FROM kv WHERE k = 'fuel_factor'").first();
+  const ff = ffr ? Number(ffr.v) : 1;
+  const kmSum = tr.reduce((a, t) => a + t.km, 0);
+  const q = await env.DB.prepare('SELECT SUM(fuel_used_l) l, SUM(km) km FROM trips WHERE COALESCE(track, 0) = 0 AND fuel_used_l > 0 AND km >= 3 AND start_ts > ? AND start_ts < ?').bind(Date.now() - 60 * 864e5, r.ts).first();
+  const ref = q && q.km > 50 ? q.l / q.km * 100 : 7.5;
+  // Con el depósito casi lleno el aforador aún no ha empezado a bajar de verdad: se usa tu consumo medio
+  let total = snap && snap.fuel_pct < 92 ? (r.fuel_after - snap.fuel_pct) / 100 * TANK_L * ff : kmSum * ref / 100;
+  const l100 = total / kmSum * 100;
+  if (!(l100 > ref * 0.6 && l100 < ref * 1.6)) total = kmSum * ref / 100; // lectura rara: mejor la media
+  const w = await fuelWeights(env, tr, total / kmSum * 100);
+  const ws = w.reduce((a, b) => a + b, 0);
+  await env.DB.batch(tr.map((t, i) => env.DB.prepare('UPDATE trips SET fuel_used_l = ? WHERE id = ?').bind(round(total * w[i] / ws, 2), t.id)));
+  return { trips: tr.length, l100: round(total / kmSum * 100, 2) };
+}
+
 async function reconcileTank(env, ts) {
   const r = await env.DB.prepare('SELECT * FROM refuels WHERE ts = ?').bind(ts).first();
   if (!r || !(r.fuel_after >= 97) || !(r.litres > 1)) return null;
   const p = await env.DB.prepare('SELECT * FROM refuels WHERE ts < ? AND fuel_after >= 97 ORDER BY ts DESC LIMIT 1').bind(ts).first();
   if (!p || !(r.odometer > p.odometer)) return null;
-  const { results: tr } = await env.DB.prepare('SELECT id, km, fuel_used_l FROM trips WHERE start_odo >= ? AND end_odo <= ? AND km > 0').bind(p.odometer, r.odometer).all();
+  const { results: tr } = await env.DB.prepare('SELECT id, km, fuel_used_l, start_ts, end_ts, avg_speed, elev, track FROM trips WHERE start_odo >= ? AND end_odo <= ? AND km > 0 ORDER BY start_ts').bind(p.odometer, r.odometer).all();
   const kmSum = tr.reduce((a, t) => a + t.km, 0);
   if (!tr.length || kmSum < (r.odometer - p.odometer) * 0.7) return null; // faltan trayectos: mejor no tocar
   const avg = r.litres / kmSum * 100;
-  const w = tr.map(t => { const g = t.fuel_used_l > 0 ? t.fuel_used_l / t.km * 100 : avg; return t.km * Math.min(avg * 1.6, Math.max(avg * 0.6, g)); });
+  const w = await fuelWeights(env, tr, avg);
   const ws = w.reduce((a, b) => a + b, 0);
   await env.DB.batch(tr.map((t, i) => env.DB.prepare('UPDATE trips SET fuel_used_l = ? WHERE id = ?').bind(round(r.litres * w[i] / ws, 2), t.id)));
   return { trips: tr.length, l100: round(avg, 2) };
