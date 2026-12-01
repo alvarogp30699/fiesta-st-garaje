@@ -133,6 +133,11 @@ export default {
       if (m === 'GET' && p === '/api/fuel/fav/prices') return json(await favPrices(env));
       if (m === 'POST' && p === '/api/fuel/fav/alert') return json(await setFavAlert(env, await req.json()));
       if (m === 'POST' && p === '/api/ask') return json(await askCar(env, await req.json()));
+      if (m === 'GET' && p === '/api/debug/locks') {
+        const row = await env.DB.prepare("SELECT ts, data FROM snapshots WHERE data LIKE '%raw_locks%' ORDER BY ts DESC LIMIT 1").first();
+        const d = row ? JSON.parse(row.data) : {};
+        return json({ ts: row ? row.ts : null, locked: d.locked ?? null, doors_open: d.doors_open || [], windows_open: d.windows_open || [], raw: d.raw_locks || null });
+      }
       if (m === 'GET' && p === '/api/anomalies') return json({ items: await anomalies(env, true) });
       if (m === 'GET' && p === '/api/outings') return json(await outings(env));
       if (m === 'GET' && (mt = p.match(/^\/api\/outings\/(\d+)$/))) return json(await outings(env, +mt[1]));
@@ -368,10 +373,20 @@ function mapTelemetry(data) {
     .map(w => /ROOF|SUN/i.test(String(w.vehicleWindow)) ? 'techo solar' : 'ventana ' + (/REAR/.test(w.vehicleWindow) ? 'trasera ' : 'delantera ') + side(w.vehicleSide));
   let locked = null;
   const lk = m.doorLockStatus;
+  const isLocked = v => /LOCK|SECURED/i.test(String(v)) && !/UNLOCK|UNSECURED/i.test(String(v));
+  const known = v => v != null && !/UNKNOWN|UNDEFINED|INVALID|NOT_?SUPPORTED|ERROR/i.test(String(v));
   if (Array.isArray(lk)) {
-    const all = lk.find(d => /ALL/.test(String(d.vehicleDoor || ''))) || lk[0];
-    if (all && all.value != null) locked = /LOCK/i.test(all.value) && !/UNLOCK/i.test(all.value);
-  } else if (lk && lk.value != null) locked = /LOCK/i.test(lk.value) && !/UNLOCK/i.test(lk.value);
+    // Si viene "todas las puertas", manda esa; si no, cerrado = todas las puertas cerradas (sin contar el portón, que en
+    // algunos modelos va aparte y sale "abierto" aunque el coche esté cerrado)
+    const all = lk.find(d => /ALL/.test(String(d.vehicleDoor || '')) && known(d.value));
+    if (all) locked = isLocked(all.value);
+    else {
+      const doorsK = lk.filter(d => known(d.value) && !/TAIL|TRUNK|LIFT|BOOT|HOOD/i.test(String(d.vehicleDoor || '')));
+      if (doorsK.length) locked = doorsK.every(d => isLocked(d.value));
+    }
+  } else if (lk && known(lk.value)) locked = isLocked(lk.value);
+  // Lo que manda Ford tal cual sobre cierres, puertas y ventanas (para el diagnóstico de Ajustes)
+  const raw_locks = { doorLockStatus: m.doorLockStatus ?? null, doorStatus: m.doorStatus ?? null, windowStatus: m.windowStatus ?? null, hoodStatus: m.hoodStatus ?? null, alarmStatus: m.alarmStatus ?? null };
   const pos = val('position');
   const loc = pos && pos.location && pos.location.lat != null ? { lat: +pos.location.lat, lon: +pos.location.lon } : null;
   // En cambio manual Ford solo informa la marcha atrás y se queda la última lectura: si es más vieja que el arranque, no vale.
@@ -399,6 +414,7 @@ function mapTelemetry(data) {
     locked,
     doors_open,
     windows_open,
+    raw_locks,
     ignition: running ? 'run' : 'off',
     ignition_raw: ign,
     battery_soc: num(val('batteryStateOfCharge')),
