@@ -133,6 +133,12 @@ export default {
       if (m === 'GET' && p === '/api/fuel/fav/prices') return json(await favPrices(env));
       if (m === 'POST' && p === '/api/fuel/fav/alert') return json(await setFavAlert(env, await req.json()));
       if (m === 'POST' && p === '/api/ask') return json(await askCar(env, await req.json()));
+      if (m === 'POST' && p === '/api/car-color/detect') { // vuelve a modo automático y lo pide a Ford
+        const cur = await carConfig(env);
+        await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('car_cfg', ?)").bind(JSON.stringify({ ...cur, color_src: '' })).run();
+        const pnt = await fordPaint(env);
+        return json({ paint: pnt, car: await carConfig(env) });
+      }
       if (m === 'GET' && p === '/api/debug/locks') {
         const row = await env.DB.prepare("SELECT ts, data FROM snapshots WHERE data LIKE '%raw_locks%' ORDER BY ts DESC LIMIT 1").first();
         const d = row ? JSON.parse(row.data) : {};
@@ -188,6 +194,12 @@ export default {
     await daily(env, event.scheduledTime);
     try { await weeklyPush(env, event.scheduledTime); } catch (e) { console.error('semanal', e); }
     try { await outingPush(env); } catch (e) { console.error('escapada', e); }
+    try { // color del coche: se pregunta a Ford si aún no se sabe (como mucho cada 6 h)
+      if (src(env) === 'ford') {
+        const pr = await env.DB.prepare("SELECT v FROM kv WHERE k = 'paint'").first(), p0 = pr ? JSON.parse(pr.v) : null;
+        if (!p0 || (!p0.hex && Date.now() - p0.at > 6 * 3600e3)) await fordPaint(env);
+      }
+    } catch (e) { console.error('color', e); await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('paint', ?)").bind(JSON.stringify({ at: Date.now(), hex: null, error: String(e.message || e).slice(0, 200) })).run(); }
     try { await coldPressureAlert(env, event.scheduledTime); } catch (e) { console.error('presiones frío', e); }
     try { await geoBackfill(env); } catch (e) { console.error('geo', e); }
     try { await elevBackfill(env); } catch (e) { console.error('elev', e); }
@@ -454,6 +466,48 @@ async function fordRefresh(env, opts = {}) {
   return { ok: true };
 }
 
+// ---------- Color del coche: lo que Ford tiene apuntado para tu bastidor (el mismo dato que usa su app) ----------
+const PAINTS = [ // de más concreto a más general
+  ['#3a3f47', /magn[eé]tic|carboniz|lead ?foot|graphite|grafito|antracit|metropolis|gris oscuro|dark gr[ae]y|shadow gr[ae]y/i],
+  ['#16181c', /negro|black|agate|absolute|panther|ebony|shadow black|nero/i],
+  ['#e9ebee', /blanco|white|frozen|oxford|arctic|star white|platinum|bianco/i],
+  ['#1f5fd1', /azul|blue|performance|deep impact|desert island|velocity|kona|lightning|grabber|atlas|chrome blue|blazer/i],
+  ['#c8102e', /rojo|red|race|lucid|ruby|rapid|magma|rosso/i],
+  ['#ff6a13', /naranja|orange|fury|ember|mango/i],
+  ['#f2c200', /amarillo|yellow|luxe|giallo/i],
+  ['#2f7d4f', /verde|green|eruption|verde/i],
+  ['#8a9099', /gris|gr[ae]y|silver|plata|moondust|solar|iconic|diffused|polymetal|argento/i]
+];
+function paintHex(name) { const n = String(name || ''); const p = PAINTS.find(([, re]) => re.test(n)); return p ? p[0] : null; }
+async function fordPaint(env) {
+  const f = await fordTokens(env);
+  const r = await fetch('https://api.vehicle.ford.com/api/fpcpl-user-garage-service/v1/user/garage', { headers: {
+    'auth-token': f.cat, 'application-id': FORD.APP_ID, 'country-code': FORD.COUNTRY, locale: FORD.LOCALE, 'user-agent': FORD.UA, accept: 'application/json' } });
+  if (!r.ok) throw httpError('Ford no ha dado los datos del coche (HTTP ' + r.status + ')', 502);
+  const g = await r.json();
+  // El coche de este bastidor dentro de la respuesta, y cualquier campo que hable de color o pintura
+  let veh = null;
+  const walk = o => { if (!o || typeof o !== 'object' || veh) return; if (Object.values(o).some(v => typeof v === 'string' && v.toUpperCase() === f.vin)) { veh = o; return; } Object.values(o).forEach(walk); };
+  walk(g);
+  const found = [];
+  const look = (o, path) => { if (!o || typeof o !== 'object') return; for (const [k, v] of Object.entries(o)) {
+    const kp = path ? path + '.' + k : k;
+    if (/colou?r|paint/i.test(k) && v != null && typeof v !== 'object') found.push([kp, String(v)]);
+    else if (/colou?r|paint/i.test(k) && typeof v === 'object') for (const [k2, v2] of Object.entries(v || {})) if (typeof v2 === 'string') found.push([kp + '.' + k2, v2]);
+    if (typeof v === 'object') look(v, kp);
+  } };
+  look(veh || g, '');
+  const named = found.find(([, v]) => paintHex(v)) || found[0] || null;
+  const out = { at: Date.now(), name: named ? named[1] : null, hex: named ? paintHex(named[1]) : null, fields: found.slice(0, 12),
+    keys: veh ? Object.keys(veh).slice(0, 60) : [] };
+  await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('paint', ?)").bind(JSON.stringify(out)).run();
+  if (out.hex) { // solo si no lo has elegido tú a mano
+    const cur = await carConfig(env);
+    if (cur.color_src !== 'user') await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('car_cfg', ?)").bind(JSON.stringify({ ...cur, color: out.hex, color_src: 'ford', color_name: out.name })).run();
+  }
+  return out;
+}
+
 async function fordConnect(env, b) {
   if (!b || typeof b.cat_refresh !== 'string' || typeof b.vin !== 'string' || b.vin.length !== 17) throw httpError('Faltan los datos de Ford', 400);
   const f = { cat: typeof b.cat === 'string' ? b.cat : null, cat_refresh: b.cat_refresh, vin: b.vin.toUpperCase(), connected_at: Date.now() };
@@ -463,6 +517,7 @@ async function fordConnect(env, b) {
   try { car = await fordCar(env); }
   catch (e) { return { ok: false, error: e.message + ((await fordLoad(env)).error ? ' · ' + (await fordLoad(env)).error : '') }; }
   await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('source', 'ford')").run();
+  try { await fordPaint(env); } catch (e) { console.error('color', e); }
   ready = false;
   return {
     ok: true,
@@ -1280,7 +1335,7 @@ async function trackPrep(env) {
 async function carConfig(env) {
   const r = await env.DB.prepare("SELECT v FROM kv WHERE k = 'car_cfg'").first();
   const o = r ? JSON.parse(r.v) : {};
-  return { name: o.name || '', model: o.model || '', tank_l: o.tank_l || TANK_L, color: o.color || '' };
+  return { name: o.name || '', model: o.model || '', tank_l: o.tank_l || TANK_L, color: o.color || '', color_src: o.color_src || '', color_name: o.color_name || '' };
 }
 async function setCarConfig(env, b) {
   const cur = await carConfig(env);
@@ -1289,7 +1344,9 @@ async function setCarConfig(env, b) {
     name: String(b.name ?? cur.name).trim().slice(0, 20),
     model: String(b.model ?? cur.model).trim().slice(0, 40),
     tank_l: t > 20 && t < 150 ? Math.round(t) : cur.tank_l,
-    color: /^#[0-9a-f]{6}$/i.test(String(b.color || '')) ? String(b.color).toLowerCase() : cur.color
+    color: /^#[0-9a-f]{6}$/i.test(String(b.color || '')) ? String(b.color).toLowerCase() : cur.color,
+    color_src: /^#[0-9a-f]{6}$/i.test(String(b.color || '')) && String(b.color).toLowerCase() !== cur.color ? 'user' : cur.color_src,
+    color_name: /^#[0-9a-f]{6}$/i.test(String(b.color || '')) && String(b.color).toLowerCase() !== cur.color ? '' : cur.color_name
   };
   await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('car_cfg', ?)").bind(JSON.stringify(o)).run();
   TANK_L = o.tank_l; CAR_MODEL = o.model || ''; CAR_LABEL = o.name || o.model || 'Tu coche';
