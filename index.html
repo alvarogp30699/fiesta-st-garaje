@@ -1323,6 +1323,12 @@ function viewAjustes() {
     3. Añade <b>Leer texto</b> debajo.<br>
     4. Ponle de nombre <b>Cómo está el coche</b>. Di "Oye Siri, cómo está el coche".</p></details>
   </div>
+  <div class="pn pad col" style="gap:10px">
+    <span class="k">Diagnóstico: cierre, puertas y ventanas</span>
+    <p class="muted" style="margin:0">Si la app dice que el coche está abierto y no lo está, toca aquí con el coche cerrado y manda una captura (o el texto copiado) a quien te pasó la app.</p>
+    <div class="btns"><button class="btn sec" id="dbgLocks">Ver lo que manda Ford</button><button class="btn sec" id="dbgCopy" style="display:none">Copiar</button></div>
+    <pre id="dbgOut" style="display:none;white-space:pre-wrap;word-break:break-all;font-size:11px;max-height:320px;overflow:auto;background:#0f1114;border-radius:10px;padding:10px;margin:0"></pre>
+  </div>
   <div class="pn pad col" style="gap:12px">
     <span class="k">Presiones de diario (bar)</span>
     <p class="muted">Los avisos de presión baja usan estas. Si las dejas vacías, se usan las que trae guardadas el coche (2,07 / 1,79). En circuito no hay avisos.</p>
@@ -1750,6 +1756,15 @@ function bindSettings() {
     catch (e) { flash('No se ha podido guardar: ' + e.message); }
   };
   const cs = $('#copySiri'); if (cs) cs.onclick = async () => { try { await navigator.clipboard.writeText(cfg.url.replace(/\/+$/, '') + '/api/siri?k=' + encodeURIComponent(cfg.key)); flash('Dirección copiada (con tu contraseña: no la compartas)'); } catch (e) { flash('No se ha podido copiar'); } };
+  const dl = $('#dbgLocks'); if (dl) dl.onclick = async () => {
+    const out = $('#dbgOut'); out.style.display = 'block'; out.textContent = 'Cargando…';
+    try {
+      const d = await api('/api/debug/locks');
+      out.textContent = `Dato de: ${d.ts ? new Date(d.ts).toLocaleString('es-ES') : '—'}\nCerrado según la app: ${d.locked}\nPuertas abiertas: ${d.doors_open.join(', ') || 'ninguna'}\nVentanas abiertas: ${d.windows_open.join(', ') || 'ninguna'}\n\n` + JSON.stringify(d.raw, null, 1);
+      $('#dbgCopy').style.display = '';
+      $('#dbgCopy').onclick = async () => { const b = $('#dbgCopy'); try { await navigator.clipboard.writeText(out.textContent); b.textContent = 'Copiado ✓'; } catch (e) { b.textContent = 'No se ha podido copiar'; } };
+    } catch (e) { out.textContent = 'Error: ' + e.message + (/404/.test(e.message) ? ' (el servidor aún no tiene esta versión)' : ''); }
+  };
   const tsi = $('#testSiri'); if (tsi) tsi.onclick = async () => {
     const o = $('#siriOut'); o.textContent = 'Preguntando…';
     try { const r = await fetch(cfg.url.replace(/\/+$/, '') + '/api/siri', { headers: { 'x-app-key': cfg.key } }); o.textContent = await r.text(); }
