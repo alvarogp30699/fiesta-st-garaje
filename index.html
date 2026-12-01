@@ -540,6 +540,7 @@ function viewMotor(c) {
     <div class="pn col" style="padding:12px;gap:6px;border-radius:12px"><span class="k">Batería</span><span class="m" style="font-size:22px;font-weight:700">${c.battery_v != null ? nf(c.battery_v, 1) : c.battery_soc != null ? nf(c.battery_soc) + '%' : '—'}</span><span style="font-size:11px;color:${running ? (c.battery_v >= 13.4 ? C.ok : C.wa) : '#7d858f'}">${running ? (c.battery_v >= 13.4 ? 'Cargando' : 'Carga baja') : 'En reposo'}</span></div>
   </div>
   ${engineSections()}
+  ${powerCard(engine && engine.power)}
   ${trackPrepCard()}
   <div class="pn pad col" style="gap:10px">
     <div class="row"><span class="k">Modo circuito</span>${c.track ? `<span class="tag" style="color:${C.ac};border-color:#4a4210">${c.track.auto ? esc(c.track.circuit) : 'Activo hasta las ' + hm(c.track.until)}</span>` : ''}</div>
@@ -607,6 +608,35 @@ function warmSvg(list) {
   });
   return `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Minutos hasta coger temperatura en cada trayecto">${g}<text x="${W}" y="${H - 4}" text-anchor="end" fill="#7d858f" font-size="9">min hasta temperatura · ✕ no llegó</text></svg>`;
 }
+// Potencia y par calculados con el par que manda el coche y las revoluciones (aproximado: lecturas cada 2 min)
+function powerCard(p) {
+  if (!p || !p.samples) return `<div class="pn pad col" style="gap:6px"><span class="k">Potencia y par</span><p class="muted" style="margin:0">Aún no hay lecturas de par del motor. Saldrán solas en tus próximos trayectos.</p></div>`;
+  const W = 340, H = 140, L0 = 34, R = 34, T = 10, B = 22;
+  const mxK = Math.max(50, ...p.curve.map(c => c.kw)) * 1.1, mxT = Math.max(100, ...p.curve.map(c => c.tq)) * 1.1;
+  const x = rpm => L0 + (rpm - 1000) / 6000 * (W - L0 - R), yk = v => T + (1 - v / mxK) * (H - T - B), yt = v => T + (1 - v / mxT) * (H - T - B);
+  const lineK = p.curve.map((c, i) => (i ? 'L' : 'M') + x(c.rpm).toFixed(1) + ' ' + yk(c.kw).toFixed(1)).join(' ');
+  const lineT = p.curve.map((c, i) => (i ? 'L' : 'M') + x(c.rpm).toFixed(1) + ' ' + yt(c.tq).toFixed(1)).join(' ');
+  const ticks = [1000, 2000, 3000, 4000, 5000, 6000, 7000].map(r => `<text x="${x(r)}" y="${H - 6}" text-anchor="middle" fill="#7d858f" font-size="9">${r / 1000}k</text>`).join('');
+  return `<div class="pn pad col" style="gap:12px">
+    <div class="row"><span class="k">Potencia y par · 30 días</span><span style="font-size:12px;color:#7d858f">${nf(p.samples)} lecturas</span></div>
+    <div class="g3">
+      <div class="col" style="gap:2px"><span class="k">Máx. potencia</span><span class="m" style="font-size:22px;font-weight:700;color:${C.ac}">${nf(p.max_cv)} <span style="font-size:12px;color:#7d858f">CV</span></span><span style="font-size:11px;color:#7d858f">${nf(p.max_kw)} kW a ${nf(p.at_rpm)} rpm</span></div>
+      <div class="col" style="gap:2px"><span class="k">Máx. par</span><span class="m" style="font-size:22px;font-weight:700">${nf(p.max_torque)} <span style="font-size:12px;color:#7d858f">N·m</span></span></div>
+      <div class="col" style="gap:2px"><span class="k">Media en marcha</span><span class="m" style="font-size:22px;font-weight:700">${nf(Math.round(p.avg_kw * 1.3596))} <span style="font-size:12px;color:#7d858f">CV</span></span></div>
+    </div>
+    ${p.curve.length >= 2 ? `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Curva de potencia y par">
+      <line x1="${L0}" x2="${W - R}" y1="${H - B}" y2="${H - B}" stroke="#1d2126"/>${ticks}
+      <path d="${lineT}" fill="none" stroke="${C.blue}" stroke-width="2" stroke-linejoin="round"/>
+      <path d="${lineK}" fill="none" stroke="${C.ac}" stroke-width="2.5" stroke-linejoin="round"/>
+      ${p.curve.map(c => `<circle cx="${x(c.rpm)}" cy="${yk(c.kw)}" r="2.5" fill="${C.ac}"/><circle cx="${x(c.rpm)}" cy="${yt(c.tq)}" r="2" fill="${C.blue}"/>`).join('')}
+      <text x="${L0 - 4}" y="${T + 8}" text-anchor="end" fill="${C.ac}" font-size="9">${nf(Math.round(mxK * 1.3596))} CV</text>
+      <text x="${W - 2}" y="${T + 8}" text-anchor="end" fill="${C.blue}" font-size="9">${nf(Math.round(mxT))} Nm</text>
+    </svg>
+    <span style="font-size:12px;color:#c9ced4"><span style="color:${C.ac}">●</span> Potencia &nbsp; <span style="color:${C.blue}">●</span> Par</span>` : ''}
+    <p class="muted" style="margin:0;font-size:12px">Calculado con el par que manda el coche y las revoluciones, con una lectura cada 2 minutos: es lo máximo que se ha pillado, no un banco de potencia. La curva se va llenando con el tiempo.</p>
+  </div>`;
+}
+
 function engineSections() {
   const e = engine;
   if (!e) return '<div class="pn pad"><p class="muted">Cargando salud del motor…</p></div>';
@@ -817,7 +847,7 @@ function viewTrip(t) {
   ${t.same ? sameCard(t) : cmp}
   <div class="pn" style="padding:4px 16px">
     ${trow('Velocidad media', nf(t.avg_speed), 'km/h')}${trow('Velocidad punta', t.max_speed_low ? '—' : nf(t.max_speed), 'km/h', true)}
-    ${trow('Régimen máximo', nf(t.max_rpm), 'rpm')}${st && st.cruise_rpm ? trow('Rpm a 110–125 km/h', nf(st.cruise_rpm), 'rpm') : ''}
+    ${trow('Régimen máximo', nf(t.max_rpm), 'rpm')}${st && st.max_kw ? trow('Potencia máxima', nf(Math.round(st.max_kw * 1.3596)) + ' CV · ' + nf(st.max_torque), 'N·m') : ''}${st && st.cruise_rpm ? trow('Rpm a 110–125 km/h', nf(st.cruise_rpm), 'rpm') : ''}
     ${trow('Motor máximo', nf(t.max_oil), '°C')}${st && st.warm_min != null ? trow('A temperatura en', nf(st.warm_min), 'min') : ''}
     ${t.circuit || t.rpm_high_pct ? trow('Sobre 4.000 rpm', nf(t.rpm_high_pct), '%') : ''}
     ${st && st.highway_pct != null ? `<div class="col" style="gap:8px;padding:10px 0;border-top:1px solid #1b1e22"><span class="k">Tipo de vía (por km)</span>
