@@ -1594,7 +1594,7 @@ function renderBadge() {
   const running = live && live.ignition !== 'off';
   const state = !live ? '' : running ? `<span class="chip live" style="color:${C.ac}"><i></i>En marcha</span>`
     : live.locked === false && live.lock_checking ? `<span class="chip" style="color:${C.wa}"><i></i>Comprobando cierre…</span>`
-    : live.locked === false ? `<span class="chip" style="color:${C.bad}"><i></i>Abierto</span>` : `<span class="chip" style="color:${C.ok}"><i></i>Cerrado</span>`;
+    : live.locked === false ? `<span class="chip" style="color:${C.bad}" title="${live.lock_ts ? 'Dato del cierre de las ' + hm(live.lock_ts) : ''}"><i></i>Abierto${live.lock_ts && Date.now() - live.lock_ts > 3600e3 ? ' · ' + hm(live.lock_ts) : ''}</span>` : `<span class="chip" style="color:${C.ok}"><i></i>Cerrado</span>`;
   const src = live && live.source === 'mock' ? `<span class="chip" style="color:${C.wa}">Prueba</span>` : '';
   $('#badge').innerHTML = tab === 'ajustes' ? '' : tab === 'estado' ? state : src;
   const [sub, title] = outingDetail && !tripDetail && tab === 'viajes' ? [`Escapada · ${outDays(outingDetail)}`, outTitle(outingDetail).toUpperCase()] : tripDetail && tab === 'viajes' ? [`${dayLabel(tripDetail.start_ts)} · ${hm(tripDetail.start_ts)} → ${hm(tripDetail.end_ts)}`, (tripDetail.from || tripDetail.to ? `${(tripDetail.from || '…').toUpperCase()} → ${(tripDetail.to || '…').toUpperCase()}` : `TRAYECTO #${pad2(tripDetail.n || tripDetail.id)}`)] : tab === 'estado' && carCfg ? [carCfg.model || 'Tu coche', (carCfg.name || 'MI COCHE').toUpperCase()] : TITLES[tab];
@@ -1807,7 +1807,7 @@ function bindSettings() {
     const out = $('#dbgOut'); out.style.display = 'block'; out.textContent = 'Cargando…';
     try {
       const d = await api('/api/debug/locks');
-      out.textContent = `Dato de: ${d.ts ? new Date(d.ts).toLocaleString('es-ES') : '—'}\nCerrado según la app: ${d.locked}\nPuertas abiertas: ${d.doors_open.join(', ') || 'ninguna'}\nVentanas abiertas: ${d.windows_open.join(', ') || 'ninguna'}\n\n` + JSON.stringify(d.raw, null, 1);
+      out.textContent = `Dato de: ${d.ts ? new Date(d.ts).toLocaleString('es-ES') : '—'}\nCerrado según la app: ${d.locked}\nEl coche mandó el cierre a las: ${d.lock_ts ? new Date(d.lock_ts).toLocaleString('es-ES') : '—'}\nPeticiones al coche: ${(d.refreshes || []).slice(-6).map(x => new Date(x.ts).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' }) + ' ' + x.why + ' (' + x.http + ')').join(', ') || 'ninguna'}\nPuertas abiertas: ${d.doors_open.join(', ') || 'ninguna'}\nVentanas abiertas: ${d.windows_open.join(', ') || 'ninguna'}\n\n` + JSON.stringify(d.raw, null, 1);
       $('#dbgCopy').style.display = '';
       $('#dbgCopy').onclick = async () => { const b = $('#dbgCopy'); try { await navigator.clipboard.writeText(out.textContent); b.textContent = 'Copiado ✓'; } catch (e) { b.textContent = 'No se ha podido copiar'; } };
     } catch (e) { out.textContent = 'Error: ' + e.message + (/404/.test(e.message) ? ' (el servidor aún no tiene esta versión)' : ''); }
