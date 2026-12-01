@@ -137,8 +137,11 @@ export default {
       if (m === 'POST' && p === '/api/lock') return json(await fordLock(env, true));
       if (m === 'POST' && p === '/api/unlock') return json(await fordLock(env, false));
       if (m === 'GET' && p === '/api/debug/comms') {
-        const row = await env.DB.prepare("SELECT ts, data FROM snapshots WHERE data LIKE '%cmd_states%' ORDER BY ts DESC LIMIT 1").first();
-        const d = row ? JSON.parse(row.data) : {};
+        // Lo más reciente que haya: la última respuesta de Ford guardada o el último dato con esta información
+        let d = {};
+        const fr = await env.DB.prepare("SELECT v FROM kv WHERE k = 'ford_raw'").first();
+        if (fr) { try { const mt = mapTelemetry(JSON.parse(fr.v)); d = { conn: mt.conn, cmd_states: mt.cmd_states }; } catch (e) {} }
+        if (!d.cmd_states || !d.cmd_states.length) { const row = await env.DB.prepare("SELECT ts, data FROM snapshots WHERE data LIKE '%cmd_states%' ORDER BY ts DESC LIMIT 1").first(); if (row) d = JSON.parse(row.data); }
         const lg = await env.DB.prepare("SELECT v FROM kv WHERE k = 'refresh_log'").first();
         return json({ conn: d.conn || null, states: d.cmd_states || [], requests: lg ? JSON.parse(lg.v) : [] });
       }
