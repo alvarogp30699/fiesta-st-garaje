@@ -1042,7 +1042,7 @@ async function prepare(env) {
   ]);
   const ccRow = ccRes;
   try { CUSTOM_CIRCUITS = JSON.parse((ccRow && ccRow.results[0] && ccRow.results[0].v) || '[]'); } catch (e) { CUSTOM_CIRCUITS = []; }
-  try { const cc = await db.prepare("SELECT v FROM kv WHERE k = 'car_cfg'").first(); if (cc) { const o = JSON.parse(cc.v); if (o.tank_l > 20 && o.tank_l < 150) TANK_L = o.tank_l; CAR_MODEL = o.model || ''; CAR_LABEL = o.name || o.model || 'Tu coche'; } } catch (e) {}
+  try { const cc = await db.prepare("SELECT v FROM kv WHERE k = 'car_cfg'").first(); if (cc) { const o = JSON.parse(cc.v); if (o.tank_l > 20 && o.tank_l < 150) TANK_L = o.tank_l; CAR_MODEL = o.model || ''; CAR_LABEL = o.name || o.model || 'Tu coche'; CAR_HP = o.hp || 0; CAR_NM = o.nm || 0; CAR_KG = o.kg || 0; } } catch (e) {}
   // Marchas: el Fiesta ST trae sus relaciones de serie; cualquier otro coche las aprende de sus propios datos
   if (!isFiesta()) { GEAR_KMH_PER_1000 = []; GEAR_FIRST = 1; }
   try { const g = await db.prepare("SELECT v FROM kv WHERE k = 'gear_ratios'").first(); if (g) { const a = JSON.parse(g.v);
@@ -1524,12 +1524,14 @@ async function trackPrep(env) {
 async function carConfig(env) {
   const r = await env.DB.prepare("SELECT v FROM kv WHERE k = 'car_cfg'").first();
   const o = r ? JSON.parse(r.v) : {};
-  return { name: o.name || '', model: o.model || '', tank_l: o.tank_l || TANK_L, color: o.color || '', color_src: o.color_src || '', color_name: o.color_name || '', has_pin: await hasPin(env) };
+  return { name: o.name || '', model: o.model || '', tank_l: o.tank_l || TANK_L, hp: o.hp || null, nm: o.nm || null, kg: o.kg || null, color: o.color || '', color_src: o.color_src || '', color_name: o.color_name || '', has_pin: await hasPin(env) };
 }
 async function setCarConfig(env, b) {
   const cur = await carConfig(env);
   const t = Number(String(b.tank_l ?? '').replace(',', '.'));
+  const numIn = (v, lo, hi, def) => { if (v === '' ) return null; const n = Number(String(v ?? '').replace(',', '.')); return n >= lo && n <= hi ? Math.round(n) : def; };
   const o = {
+    hp: numIn(b.hp, 40, 1000, cur.hp), nm: numIn(b.nm, 50, 1500, cur.nm), kg: numIn(b.kg, 500, 4000, cur.kg),
     name: String(b.name ?? cur.name).trim().slice(0, 20),
     model: String(b.model ?? cur.model).trim().slice(0, 40),
     tank_l: t > 20 && t < 150 ? Math.round(t) : cur.tank_l,
@@ -1538,7 +1540,7 @@ async function setCarConfig(env, b) {
     color_name: /^#[0-9a-f]{6}$/i.test(String(b.color || '')) && String(b.color).toLowerCase() !== cur.color ? '' : cur.color_name
   };
   await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('car_cfg', ?)").bind(JSON.stringify(o)).run();
-  TANK_L = o.tank_l; CAR_MODEL = o.model || ''; CAR_LABEL = o.name || o.model || 'Tu coche';
+  TANK_L = o.tank_l; CAR_MODEL = o.model || ''; CAR_LABEL = o.name || o.model || 'Tu coche'; CAR_HP = o.hp || 0; CAR_NM = o.nm || 0; CAR_KG = o.kg || 0;
   return o;
 }
 
@@ -1849,18 +1851,21 @@ async function engineStats(env, days) {
     const k = c.data_ts || c.ts; if (seen.has(k)) continue; seen.add(k);
     const trip = trips.find(t => k >= t.start_ts - 60e3 && k <= t.end_ts + 60e3);
     if (!trip) continue;
-    S.push({ ts: k, trip, spd: c.speed_kmh || 0, rpm: c.rpm || 0, temp: c.oil_c ?? c.coolant_c ?? null, bat: c.battery_v, gear: gearFrom(c.speed_kmh, c.rpm), tq: c.torque_nm ?? null, kw: powerKw(c) });
+    S.push({ ts: k, trip, spd: c.speed_kmh || 0, rpm: c.rpm || 0, temp: c.oil_c ?? c.coolant_c ?? null, bat: c.battery_v, gear: gearFrom(c.speed_kmh, c.rpm), thr: c.throttle_pct || 0, kw: powerKw(c) });
   }
-  // Curva de potencia y par: lo máximo visto en cada tramo de 500 rpm (con más datos se va llenando)
+  // Potencia: la de banco (Ajustes) y la que se usa de verdad (estimada con vueltas y acelerador)
   const pw = S.filter(p => p.kw != null);
-  const curve = [];
-  for (let r0 = 1000; r0 < 7000; r0 += 500) {
-    const b = pw.filter(p => p.rpm >= r0 && p.rpm < r0 + 500);
-    if (b.length) curve.push({ rpm: r0 + 250, kw: Math.max(...b.map(p => p.kw)), tq: Math.max(...b.map(p => p.tq || 0)), n: b.length });
-  }
   const topKw = pw.length ? pw.reduce((a, p) => p.kw > a.kw ? p : a) : null;
-  const power = pw.length ? { samples: pw.length, curve, max_kw: topKw.kw, max_cv: Math.round(topKw.kw * 1.3596), at_rpm: topKw.rpm, at_ts: topKw.ts, trip_id: topKw.trip.id,
-    max_torque: Math.max(...pw.map(p => p.tq || 0)), avg_kw: Math.round(pw.filter(p => p.spd > 0).reduce((a, p) => a + p.kw, 0) / Math.max(1, pw.filter(p => p.spd > 0).length)) } : null;
+  const avgKw = pw.length ? pw.reduce((a, p) => a + p.kw, 0) / pw.length : 0;
+  const power = CAR_HP && CAR_NM ? {
+    hp: CAR_HP, nm: CAR_NM, kg: CAR_KG || null,
+    kg_per_cv: CAR_KG ? Math.round(CAR_KG / CAR_HP * 100) / 100 : null, cv_per_t: CAR_KG ? Math.round(CAR_HP / CAR_KG * 1000) : null,
+    curve: modelCurve(), samples: pw.length,
+    max_cv: topKw ? Math.round(topKw.kw * 1.3596) : null, at_rpm: topKw ? topKw.rpm : null, at_ts: topKw ? topKw.ts : null, trip_id: topKw ? topKw.trip.id : null,
+    avg_cv: pw.length ? Math.round(avgKw * 1.3596) : null,
+    over_half_pct: pw.length ? Math.round(pw.filter(p => p.kw * 1.3596 >= CAR_HP / 2).length / pw.length * 100) : null,
+    full_pct: pw.length ? Math.round(pw.filter(p => p.thr >= 90).length / pw.length * 100) : null
+  } : null;
   const live = S.filter(p => p.rpm > 0);
   // Tiempo en cada franja de vueltas (cada lectura vale lo mismo: llegan cada ~2 min)
   const BANDS = [[0, 1100, 'Ralentí'], [1100, 2000, '1.100–2.000'], [2000, 2500, '2.000–2.500'], [2500, 3000, '2.500–3.000'], [3000, 4000, '3.000–4.000'], [4000, 5000, '4.000–5.000'], [5000, 9000, '+5.000']];
@@ -1915,7 +1920,7 @@ async function engineStats(env, days) {
   const month0 = new Date(Date.now() + tzOff(Date.now())); month0.setUTCDate(1); month0.setUTCHours(0, 0, 0, 0);
   return {
     days, samples: live.length, trips: per.length, score, tips,
-    rpm_bands: rpmBands, gears, gear_ratios: GEAR_KMH_PER_1000, gear_first: GEAR_FIRST, scatter,
+    rpm_bands: rpmBands, gears, gear_ratios: GEAR_KMH_PER_1000, gear_first: GEAR_FIRST, scatter, power,
     warm: per.filter(p => p.warm_min != null || !p.reached).map(p => ({ id: p.id, ts: p.ts, min: p.warm_min, reached: p.reached, km: p.km })),
     max_temp_trips: per.map(p => ({ id: p.id, ts: p.ts, t: p.max_temp })).filter(p => p.t),
     alternator: altS.map(p => ({ ts: p.ts, v: p.alt_v })), alt_avg: altAvg,
@@ -2105,6 +2110,7 @@ const r2 = v => v == null ? null : Math.round(v * 100) / 100;
 let GEAR_KMH_PER_1000 = [7.6, 13.4, 20.3, 27.0, 33.6, 40.6]; // se afinan solas con tus datos (calibrateGears)
 let GEAR_FIRST = 1;        // número de la marcha más corta que se ha visto (si nunca vas en 1ª a más de 12 km/h, empieza en 2ª)
 let CAR_MODEL = '', CAR_LABEL = 'Tu coche';
+let CAR_HP = 0, CAR_NM = 0, CAR_KG = 0;   // potencia y par de banco y peso (Ajustes → Tu coche)
 const isFiesta = () => /fiesta/i.test(CAR_MODEL);
 function gearFrom(speed, rpm) {
   if (!speed || speed < 8 || !rpm || rpm < 1100 || !GEAR_KMH_PER_1000.length) return null;
@@ -2180,10 +2186,28 @@ function roadMix(t) {
 }
 
 // Lecturas del coche durante el trayecto (una por cada dato nuevo que mandó)
+// Curva aproximada de un motor turbo a partir de los datos de banco: el par sube hasta el máximo hacia 2.500 rpm,
+// se mantiene hasta que la potencia llega a su tope y desde ahí la potencia queda plana (cae un poco pasado 6.300).
+function engineTorqueAt(rpm) {
+  if (!CAR_HP || !CAR_NM || !rpm) return null;
+  const kwMax = CAR_HP / 1.3596;
+  let tq = rpm < 1500 ? CAR_NM * 0.55 * Math.max(0.5, rpm / 1500) : rpm < 2500 ? CAR_NM * (0.55 + 0.45 * (rpm - 1500) / 1000) : Math.min(CAR_NM, kwMax * 9549 / rpm);
+  if (rpm > 6300) tq *= Math.max(0.6, 1 - (rpm - 6300) / 3000);
+  return tq;
+}
+function modelCurve() {
+  if (!CAR_HP || !CAR_NM) return null;
+  const pts = [];
+  for (let r = 1000; r <= 6750; r += 250) { const tq = engineTorqueAt(r); pts.push({ rpm: r, tq: Math.round(tq), cv: Math.round(tq * r / 9549 * 1.3596) }); }
+  return pts;
+}
+// Potencia que se estaba usando (estimada): par que da el motor a esas vueltas × lo pisado que va el acelerador.
+// El dato de par que manda Ford no se usa: no cuadra con las vueltas ni con el pedal.
 function powerKw(c) {
-  if (c.torque_nm == null || !c.rpm || c.rpm < 800) return null;
-  const kw = c.torque_nm * c.rpm / 9549;
-  return kw > 0 && kw < 400 ? Math.round(kw) : null;
+  if (!CAR_HP || !CAR_NM || !c.rpm || c.rpm < 800 || !(c.speed_kmh > 0)) return null;
+  const pedal = Math.max(0, Math.min(100, c.throttle_pct || 0)) / 100;
+  if (pedal < 0.03) return 0;   // pie levantado: retención, no empuja
+  return Math.round(engineTorqueAt(c.rpm) * pedal * c.rpm / 9549);
 }
 async function tripSeries(env, t) {
   const { results } = await env.DB.prepare('SELECT data FROM snapshots WHERE ts BETWEEN ? AND ? ORDER BY ts')
@@ -2196,7 +2220,7 @@ async function tripSeries(env, t) {
     seen.add(k);
     const ty = c.tyres || {};
     series.push({ ts: k, spd: c.speed_kmh || 0, rpm: c.rpm || 0, temp: c.oil_c ?? c.coolant_c ?? null, fuel: c.fuel_pct, bat: c.battery_v,
-      thr: c.throttle_pct || 0, brake: c.brake_pct || 0, gear: gearFrom(c.speed_kmh, c.rpm), tq: c.torque_nm ?? null, kw: powerKw(c),
+      thr: c.throttle_pct || 0, brake: c.brake_pct || 0, gear: gearFrom(c.speed_kmh, c.rpm), tqf: c.torque_nm ?? null, kw: powerKw(c),
       tf: ty.fl != null && ty.fr != null ? r2((ty.fl + ty.fr) / 2) : null, tr: ty.rl != null && ty.rr != null ? r2((ty.rl + ty.rr) / 2) : null });
   }
   const moving = series.filter(p => p.spd > 0);
@@ -2207,8 +2231,8 @@ async function tripSeries(env, t) {
     tyre_rise: (() => { const a = series.find(p => p.tf != null), b = [...series].reverse().find(p => p.tf != null); return a && b ? { front: r2(b.tf - a.tf), rear: r2(b.tr - a.tr), from: [a.tf, a.tr], to: [b.tf, b.tr] } : null; })(),
     alternator_v: (() => { const v = series.filter(p => p.rpm > 1500 && p.bat).map(p => p.bat); return v.length ? r2(v.reduce((a, b) => a + b, 0) / v.length) : null; })(),
     gears: (() => { const g = {}; for (const p of series) if (p.gear) g[p.gear] = (g[p.gear] || 0) + 1; return g; })(),
-    max_torque: (() => { const v = series.filter(p => p.tq != null).map(p => p.tq); return v.length ? Math.max(...v) : null; })(),
     max_kw: (() => { const v = series.filter(p => p.kw != null).map(p => p.kw); return v.length ? Math.max(...v) : null; })(),
+    max_cv_pct: (() => { const v = series.filter(p => p.kw != null).map(p => p.kw); return v.length && CAR_HP ? Math.round(Math.max(...v) * 1.3596 / CAR_HP * 100) : null; })(),
     avg_kw: (() => { const v = series.filter(p => p.kw != null && p.spd > 0); return v.length ? Math.round(v.reduce((a, p) => a + p.kw, 0) / v.length) : null; })(),
     cold_revs: (() => { const c = series.filter(p => p.temp != null && p.temp < 70 && p.rpm > 3000); return c.length ? { rpm: Math.max(...c.map(p => p.rpm)), temp: Math.min(...c.map(p => p.temp)) } : null; })()
   } : null;
