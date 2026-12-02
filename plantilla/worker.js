@@ -488,7 +488,9 @@ function mapTelemetry(data) {
     speed_kmh: running ? Math.round((num(val('speed')) || 0) * 3.6) : 0, // Ford la manda en m/s
     gear: running ? (GEARS[String(gearRaw).toUpperCase()] ?? gearRaw ?? gearFrom(Math.round((num(val('speed')) || 0) * 3.6), num(val('engineSpeed')))) : null,
     rpm: running ? Math.round(num(val('engineSpeed')) || 0) : 0,
-    // Par que sale del motor hacia la caja (N·m) y la potencia que da a esas vueltas (kW = N·m × rpm / 9549)
+    // Par que manda Ford ("torqueAtTransmission"). Se guarda tal cual pero NO se usa para calcular potencia:
+    // con datos reales no cuadra con las vueltas ni con el acelerador (628 N·m al 22 % en 2ª, 356 N·m sin acelerar),
+    // así que no es el par del motor en ese momento.
     torque_nm: running && num(val('torqueAtTransmission')) > 0 && num(val('torqueAtTransmission')) < 700 ? Math.round(num(val('torqueAtTransmission'))) : null,
     throttle_pct: running ? Math.round(num(val('acceleratorPedalPosition')) || 0) : 0,
     brake_pct: running && (brake === true || /ON|APPLIED|PRESS/i.test(String(brake))) ? 100 : 0,
@@ -1913,7 +1915,7 @@ async function engineStats(env, days) {
   const month0 = new Date(Date.now() + tzOff(Date.now())); month0.setUTCDate(1); month0.setUTCHours(0, 0, 0, 0);
   return {
     days, samples: live.length, trips: per.length, score, tips,
-    rpm_bands: rpmBands, gears, gear_ratios: GEAR_KMH_PER_1000, gear_first: GEAR_FIRST, scatter, power,
+    rpm_bands: rpmBands, gears, gear_ratios: GEAR_KMH_PER_1000, gear_first: GEAR_FIRST, scatter,
     warm: per.filter(p => p.warm_min != null || !p.reached).map(p => ({ id: p.id, ts: p.ts, min: p.warm_min, reached: p.reached, km: p.km })),
     max_temp_trips: per.map(p => ({ id: p.id, ts: p.ts, t: p.max_temp })).filter(p => p.t),
     alternator: altS.map(p => ({ ts: p.ts, v: p.alt_v })), alt_avg: altAvg,
