@@ -829,7 +829,7 @@ function viewViajes() {
     const d = dayLabel(t.start_ts);
     if (d !== day) { flush(); day = d; group = ''; }
     group += `<button class="li" data-trip="${t.id}" style="grid-template-columns:34px 1fr 92px">
-      <span class="m" style="font-size:13px;color:#7d858f;font-weight:600">#${pad2(t.n || t.id)}</span>
+      <span class="m" style="font-size:13px;color:#7d858f;font-weight:600">#${pad2(t.n || t.id)}${outings && outings.some(o => (o.ids || []).includes(t.id)) ? `<br><span style="font-size:14px" title="Escapada">🧭</span>` : ''}</span>
       <span class="col" style="gap:2px"><span class="m" style="font-size:16px;font-weight:600">${t.from || t.to ? `${esc(t.from || '…')} → ${esc(t.to || '…')} <span style="font-size:12px;color:#7d858f;font-weight:500">${hm(t.start_ts)}</span>` : `${hm(t.start_ts)} → ${hm(t.end_ts)}`}${t.track ? ` <span class="tag" style="color:${C.ac};border-color:#4a4210;font-size:10px">${t.circuit ? '🏁 ' + esc(t.circuit.replace('Circuito de ', '')) : 'Circuito'}</span>` : ''}</span><span style="font-size:12px;color:#7d858f">Media ${nf(t.avg_speed)}${t.max_speed != null ? ' · máx. ' + nf(t.max_speed) : ''}${t.cost_eur != null ? ' · ' + nf(t.cost_eur, 2) + ' €' : ''}</span></span>
       <span class="col" style="gap:4px;align-items:flex-end"><span class="m" style="font-size:18px;font-weight:700">${nf(t.km, 1)} km</span>${spark(t.spark)}</span>
     </button>`;
@@ -885,7 +885,9 @@ function viewTrip(t) {
   const tyre = st && st.tyre_rise && (st.tyre_rise.front || st.tyre_rise.rear) ? `<div class="pn pad col" style="gap:8px"><span class="k">Presiones al calentarse</span>
     <div class="row"><span>Delante</span><span class="m" style="font-weight:700">${nf(st.tyre_rise.from[0], 2)} → ${nf(st.tyre_rise.to[0], 2)} <span style="color:${C.ac}">(${st.tyre_rise.front >= 0 ? '+' : ''}${nf(st.tyre_rise.front, 2)})</span></span></div>
     <div class="row"><span>Detrás</span><span class="m" style="font-weight:700">${nf(st.tyre_rise.from[1], 2)} → ${nf(st.tyre_rise.to[1], 2)} <span style="color:${C.ac}">(${st.tyre_rise.rear >= 0 ? '+' : ''}${nf(st.tyre_rise.rear, 2)})</span></span></div></div>` : '';
+  const og = !outingDetail && outings ? outings.find(o => (o.ids || []).includes(t.id)) : null;
   return `
+  ${og ? `<button class="pn pad row" data-outing="${og.id}" style="width:100%;text-align:left;border-color:${C.ac}"><span style="font-size:15px;font-weight:600">🧭 Parte de la escapada a ${esc(outTitle(og))}</span><span style="font-size:12px;color:${C.ac}">${og.trips} viajes · ${nf(og.km)} km ›</span></button>` : ''}
   ${t.circuit ? `<div class="pn pad row"><span class="k" style="color:${C.ac}">🏁 ${esc(t.circuit)}</span><span style="font-size:12px;color:#7d858f">Sesión en circuito</span></div>` : ''}
   <div class="pn" style="overflow:hidden;position:relative"><div id="tripMapHost" class="map"></div>
     <div class="m" style="position:absolute;left:10px;bottom:22px;z-index:500;display:flex;gap:10px;background:rgba(10,11,13,.85);border-radius:8px;padding:6px 10px;font-size:11px">
@@ -1782,7 +1784,7 @@ function afterRender() {
   });
   const back = $('#backTrips'); if (back) back.onclick = () => { if (tripDetail) tripDetail = null; else outingDetail = null; animate = true; render(); };
   document.querySelectorAll('[data-outing]').forEach(b => b.onclick = async () => {
-    try { outingDetail = await api('/api/outings/' + b.dataset.outing); error = null; } catch (e) { error = e.message; }
+    try { outingDetail = await api('/api/outings/' + b.dataset.outing); tripDetail = null; error = null; } catch (e) { error = e.message; }
     animate = true; render(); $('#main').scrollTop = 0;
   });
   const oh = $('#outMapHost');

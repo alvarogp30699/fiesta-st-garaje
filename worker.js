@@ -2555,7 +2555,7 @@ async function outings(env, id) {
     const o = { id: first.id, start_ts: first.start_ts, end_ts: last.end_ts, trips: g.trips.length, km: round(km, 0),
       drive_s: g.trips.reduce((a, t) => a + (t.duration_s || 0), 0), fuel_l: round(fuel, 1), cost_eur: round(cost, 2),
       l100: km ? round(fuel / km * 100, 1) : null, far_km: Math.round(g.far), place, town, max_alt: maxAlt, up: maxAlt != null ? up : null,
-      top_speed: Math.max(...g.trips.map(t => t.max_speed || 0)) || null };
+      top_speed: Math.max(...g.trips.map(t => t.max_speed || 0)) || null, ids: g.trips.map(t => t.id) };
     if (id && o.id === id) {
       o.list = g.trips.map(t => ({ id: t.id, start_ts: t.start_ts, end_ts: t.end_ts, km: t.km, track: t.track, circuit: t.circuit,
         legs: (() => { try { const p = t.path ? JSON.parse(t.path) : null; if (p && p.legs) return p.legs.map(l => l.c); } catch (e) {} return [t.pts.map(q => [q[0], q[1]])]; })() }));
