@@ -450,7 +450,9 @@ function mapTelemetry(data) {
   const lock_ts = (() => { const x = Array.isArray(lk) ? (lk.find(d => /ALL/.test(String(d.vehicleDoor || ''))) || lk[0]) : lk; const t = x && Date.parse(x.updateTime); return t || null; })();
   const raw_locks = { doorLockStatus: m.doorLockStatus ?? null, doorStatus: m.doorStatus ?? null, windowStatus: m.windowStatus ?? null, hoodStatus: m.hoodStatus ?? null, alarmStatus: m.alarmStatus ?? null };
   const pos = val('position');
-  const loc = pos && pos.location && pos.location.lat != null ? { lat: +pos.location.lat, lon: +pos.location.lon } : null;
+  // Ford a veces manda 0,0 (sin fix de GPS al arrancar): eso no es una posición, se descarta
+  const loc = pos && pos.location && pos.location.lat != null && !(Math.abs(+pos.location.lat) < 0.01 && Math.abs(+pos.location.lon) < 0.01)
+    && Math.abs(+pos.location.lat) <= 90 && Math.abs(+pos.location.lon) <= 180 ? { lat: +pos.location.lat, lon: +pos.location.lon } : null;
   // En cambio manual Ford solo informa la marcha atrás y se queda la última lectura: si es más vieja que el arranque, no vale.
   const gUpd = m.gearLeverPosition && m.gearLeverPosition.updateTime ? Date.parse(m.gearLeverPosition.updateTime) : 0;
   const iUpd = m.ignitionStatus && m.ignitionStatus.updateTime ? Date.parse(m.ignitionStatus.updateTime) : 0;
@@ -851,7 +853,7 @@ function processCar(db, st, c, opts = {}) {
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .bind(t.start_ts, t.end_ts, t.start_odo, endOdo, km, dur, Math.round(km / (dur / 3600)), noLive ? null : t.max_speed,
           noLive ? null : t.max_rpm, Math.max(t.max_oil, c.oil_c ?? c.coolant_c ?? 0), noLive ? null : Math.round(t.thr / Math.max(1, t.n)), noLive ? null : Math.round((t.hi / Math.max(1, t.n)) * 100), round(usedL, 2),
-          t.start?.[0] ?? null, t.start?.[1] ?? null, end?.[0] ?? null, end?.[1] ?? null, JSON.stringify(pts), sess.track ? 1 : 0, sess.circuit));
+          t.start?.[0] ?? pts[0]?.[0] ?? null, t.start?.[1] ?? pts[0]?.[1] ?? null, end?.[0] ?? null, end?.[1] ?? null, JSON.stringify(pts), sess.track ? 1 : 0, sess.circuit));
     }
     st.trip = null;
     if (c.location) st.parked = { ts: c.ts, lat: c.location.lat, lon: c.location.lon };
@@ -2652,6 +2654,18 @@ async function fixMaxSpeed(env, t) {
 }
 
 async function pathBackfill(env) {
+  if (!(await env.DB.prepare("SELECT 1 FROM kv WHERE k = 'nullisland_v1'").first())) { // viajes con un punto 0,0 de Ford
+    const { results } = await env.DB.prepare("SELECT id, points FROM trips WHERE points LIKE '%[0,0,%'").all();
+    for (const x of results) {
+      let pts; try { pts = JSON.parse(x.points || '[]'); } catch (e) { continue; }
+      const ok = pts.filter(p => !(Math.abs(p[0]) < 0.01 && Math.abs(p[1]) < 0.01));
+      if (!ok.length || ok.length === pts.length) continue;
+      await env.DB.prepare('UPDATE trips SET points = ?, start_lat = ?, start_lon = ?, end_lat = ?, end_lon = ?, path = NULL, elev = NULL WHERE id = ?')
+        .bind(JSON.stringify(ok), ok[0][0], ok[0][1], ok[ok.length - 1][0], ok[ok.length - 1][1], x.id).run();
+    }
+    await env.DB.prepare("UPDATE snapshots SET data = json_remove(data, '$.location') WHERE abs(json_extract(data, '$.location.lat')) < 0.01 AND abs(json_extract(data, '$.location.lon')) < 0.01").run();
+    await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('nullisland_v1', '1')").run();
+  }
   if (!(await env.DB.prepare("SELECT 1 FROM kv WHERE k = 'maxfix_v1'").first())) {
     const { results } = await env.DB.prepare('SELECT id, points, max_speed FROM trips WHERE COALESCE(track, 0) = 0').all();
     for (const x of results) await fixMaxSpeed(env, x);
