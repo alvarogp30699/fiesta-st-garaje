@@ -2511,12 +2511,32 @@ async function outings(env, id) {
   const price = await priceFinder(env);
   const groups = [];
   let cur = null;
-  for (const t of results) {
+  // Un trayecto corto pegado a la escapada (menos de 3 h entre medias y sin pasar por casa) también es parte de ella:
+  // p. ej. salir de casa, parar a recoger a alguien y luego hacer el viaje largo.
+  const LINK_MS = 3 * 3600e3, atHome = q => q && away(q[0], q[1]) < 1;
+  const used = new Set();
+  for (let i = 0; i < results.length; i++) {
+    const t = results[i];
     const pts = JSON.parse(t.points || '[]');
     let far = 0, farPt = null;
     for (const q of pts) { const d = away(q[0], q[1]); if (d > far) { far = d; farPt = q; } }
-    if (far < FAR_KM) { cur = null; continue; }
-    if (!cur || t.start_ts - cur.end_ts > 30 * 3600e3) { cur = { trips: [], far: 0 }; groups.push(cur); }
+    if (far < FAR_KM) {
+      if (cur && t.start_ts - cur.end_ts < LINK_MS && !atHome(pts[0])) { cur.trips.push({ ...t, pts }); cur.end_ts = t.end_ts; used.add(t.id); if (atHome(pts[pts.length - 1])) cur = null; continue; }
+      cur = null; continue;
+    }
+    if (!cur || t.start_ts - cur.end_ts > 30 * 3600e3) {
+      cur = { trips: [], far: 0 }; groups.push(cur);
+      // trayectos cortos justo antes (sin haber vuelto a casa)
+      let nextStart = t.start_ts;
+      for (let j = i - 1; j >= 0; j--) {
+        const pv = results[j]; if (used.has(pv.id)) break;
+        const pp = JSON.parse(pv.points || '[]');
+        if (!pp.length || nextStart - pv.end_ts > LINK_MS || atHome(pp[pp.length - 1])) break;
+        cur.trips.unshift({ ...pv, pts: pp }); used.add(pv.id); nextStart = pv.start_ts;
+        if (atHome(pp[0])) break;
+      }
+    }
+    used.add(t.id);
     cur.trips.push({ ...t, pts });
     cur.end_ts = t.end_ts;
     if (far > cur.far) { cur.far = far; cur.farPt = farPt; }
