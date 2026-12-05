@@ -789,7 +789,7 @@ function processCar(db, st, c, opts = {}) {
       if (c.tyres && !c.track && (c.coolant_c ?? c.oil_c ?? 99) < 45) st.coldTyres = { ts: c.data_ts || c.ts, ...c.tyres };
       st.trip = {
         start_ts: c.data_ts && c.data_ts < c.ts ? c.data_ts : c.ts, start_odo: c.odometer_km, start_fuel: c.fuel_pct, start_oil: c.oil_c ?? c.coolant_c,
-        start: c.location ? [c.location.lat, c.location.lon] : null, track: !!c.track,
+        start: c.location ? [c.location.lat, c.location.lon] : null, track: !!c.track && !c.track.auto,   // solo el modo circuito puesto a mano; el automático (aparcado dentro) se decide por el recorrido
         pts: [], n: 0, spd: 0, thr: 0, hi: 0, max_speed: 0, max_rpm: 0, max_oil: 0, warm: false, moving: 0, last_dts: 0
       };
     }
