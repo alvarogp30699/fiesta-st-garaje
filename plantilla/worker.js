@@ -2049,6 +2049,12 @@ function sparseTrip(pts) {
   for (let i = 1; i < pts.length; i++) if ((pts[i][3] || 0) - (pts[i - 1][3] || 0) > 180e3 && distKm(pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1]) > 0.5) return true;
   return false;
 }
+// Tramos de la ruta que son un rodeo: mucho más largos que la línea recta entre sus dos puntos
+function badLegs(kms, wp) {
+  const out = [];
+  kms.forEach((k, i) => { const d = distKm(wp[i][0], wp[i][1], wp[i + 1][0], wp[i + 1][1]); if (k > d * 1.6 + 0.4) out.push(i); });
+  return out;
+}
 async function tripPath(env, t, pts) {
   if (t.path) { try { const p = JSON.parse(t.path); if (p && p.legs) return p; } catch (e) {} }
   if (t.circuit || t.track || pts.length < 2) return null;
@@ -2067,13 +2073,26 @@ async function tripPath(env, t, pts) {
       if (!r.ok) return { err: 'HTTP ' + r.status };
       const j = await r.json(), route = j.routes && j.routes[0];
       if (!route || !route.legs || route.legs.length !== wp.length - 1) return { err: 'sin ruta ' + (j.code || '') };
-      return { route, km: route.distance / 1000 };
+      return { route, km: route.distance / 1000, bad: badLegs(route.legs.map(l => l.distance / 1000), wp) };
     };
+    // Mejor resultado: km creíbles y con menos tramos que dan rodeos
+    const better = (a, b) => !b || b.err ? a : !a || a.err ? b : okKm(b.km) !== okKm(a.km) ? (okKm(b.km) ? b : a) : b.bad.length < a.bad.length ? b : a;
     // Si sale mucho más larga o corta que los km del cuentakilómetros, no es la que hiciste: se reintenta con el rumbo
     // y, si tampoco, solo con los puntos en los que ibas despacio o parado
     const okKm = km => !t.km || (km <= t.km * 1.4 + 1 && km >= t.km * 0.6 - 1);
     let res = await ask(way, false), tries = [res.err || 'km ' + round(res.km, 1)];
-    if (!res.err && !okKm(res.km)) { res = await ask(way, true); tries.push(res.err || 'rumbo ' + round(res.km, 1)); }
+    if (!res.err && (!okKm(res.km) || res.bad.length)) { const b = await ask(way, true); tries.push(b.err || 'rumbo ' + round(b.km, 1)); res = better(res, b); }
+    // Un punto pillado en la carretera de al lado (típico a mucha velocidad junto a una autovía) hace que la ruta
+    // vaya y vuelva: se quita ese punto y se une el anterior con el siguiente
+    for (let k = 0; k < 3 && !res.err && res.bad.length && way.length > 2; k++) {
+      const drop = new Set();
+      for (const i of res.bad) drop.add(res.bad.includes(i + 1) || i === 0 ? i + 1 : i + 1 < way.length - 1 ? i + 1 : i);
+      drop.delete(0); drop.delete(way.length - 1);
+      if (!drop.size) break;
+      const w2 = way.filter((_, i) => !drop.has(i));
+      const b = await ask(w2, false); tries.push(b.err || 'sin ' + drop.size + ' ' + round(b.km, 1));
+      if (!b.err && better(res, b) === b) { res = b; way = w2; } else break;
+    }
     if (!res.err && !okKm(res.km) && way.length > 3) {
       const slow = way.filter((p, i) => i === 0 || i === way.length - 1 || !(p[2] > 40));
       if (slow.length < way.length) { way = slow; res = await ask(way, false); tries.push(res.err || 'despacio ' + round(res.km, 1)); }
@@ -2674,6 +2693,17 @@ async function fixMaxSpeed(env, t) {
 }
 
 async function pathBackfill(env) {
+  if (!(await env.DB.prepare("SELECT 1 FROM kv WHERE k = 'detour_v1'").first())) { // rutas ya hechas con rodeos: se rehacen
+    const { results } = await env.DB.prepare('SELECT id, path FROM trips WHERE path IS NOT NULL').all();
+    for (const x of results) {
+      let p; try { p = JSON.parse(x.path); } catch (e) { continue; }
+      if (!p || !p.legs) continue;
+      const kms = p.legs.map(l => l.c.reduce((a, q, i) => i ? a + distKm(l.c[i - 1][0], l.c[i - 1][1], q[0], q[1]) : 0, 0));
+      const wp = p.legs.map(l => l.c[0]).concat([p.legs[p.legs.length - 1].c.slice(-1)[0]]);
+      if (badLegs(kms, wp).length) await env.DB.prepare('UPDATE trips SET path = NULL WHERE id = ?').bind(x.id).run();
+    }
+    await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('detour_v1', '1')").run();
+  }
   if (!(await env.DB.prepare("SELECT 1 FROM kv WHERE k = 'nullisland_v1'").first())) { // viajes con un punto 0,0 de Ford
     const { results } = await env.DB.prepare("SELECT id, points FROM trips WHERE points LIKE '%[0,0,%'").all();
     for (const x of results) {
