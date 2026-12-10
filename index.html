@@ -139,7 +139,7 @@ let outings = null, outingDetail = null, lockMsg = '', notifP = null, LLC = null
 let live = null, hist = null, battery = null, refuels = null, trips = null, records = null, tripDetail = null, maint = null, fuel = null, fuelErr = null;
 let error = null, notice = null, timer = null, sheet = null, loaded = {}, animate = true;
 let trackPrepData = null, prepTab = 'antes';
-let carCfg = (() => { try { return JSON.parse(localStorage.getItem('fst_car') || 'null'); } catch (e) { return null; } })(), fordSt = null, backups = null, favHist = null, advice = null, monthSum = null, engine = null, lastTrip = null, viajesPeriod = 'semana', tripFilter = 'todos', tripsAll = false, expenses = null, commute = null, places = [], tyrePrefs = null, tyreSet = null, deadlines = null, trackdays = null, driveDismissed = false, driveForced = false, parking = null, guard = null, circuits = null, customCircuits = [];
+let carCfg = (() => { try { return JSON.parse(localStorage.getItem('fst_car') || 'null'); } catch (e) { return null; } })(), fordSt = null, backups = null, favHist = null, advice = null, monthSum = null, engine = null, lastTrip = null, viajesPeriod = 'semana', tripFilter = 'todos', tripsAll = false, expenses = null, commute = null, places = [], tyrePrefs = null, tyreSet = null, deadlines = null, trackdays = null, driveDismissed = false, driveForced = false, parking = null, guard = null, circuits = null, customCircuits = [], placeSug = null, homeTr = null, fuelModel = null;
 
 // ---------- Vibración (Android: vibrate; iPhone: truco del interruptor nativo) ----------
 const hapEl = (() => {
@@ -239,6 +239,9 @@ async function loadFor(t, force) {
   if (t === 'estado') add('lasttrip', 120e3, async () => { const r = await api('/api/trips?limit=1'); lastTrip = r.trips && r.trips[0] || null; });
   if (t === 'estado' || t === 'datos') add('advice', 900e3, async () => { advice = await api('/api/fuel/advice'); });
   if (t === 'viajes') add('month', 600e3, async () => { monthSum = await api('/api/month'); });
+  if (t === 'ajustes') add('placesug', 120e3, async () => { const [a, b] = await Promise.all([api('/api/places'), api('/api/places/suggest')]); places = a.places || []; placeSug = b.suggestions || []; });
+  if (t === 'estado') add('hometrip', 300e3, async () => { homeTr = await api('/api/home-trip').catch(() => null); });
+  if (t === 'datos') add('fuelmodel', 3600e3, async () => { fuelModel = await api('/api/fuel-model').catch(() => null); });
   if (t === 'motor') add('trackprep', 1800e3, async () => { trackPrepData = await api('/api/trackprep'); });
   if (t === 'motor') add('engine', 600e3, async () => { engine = await api('/api/engine?days=30'); });
   if (t === 'datos') add('expenses', 120e3, async () => { expenses = await api('/api/expenses'); });
@@ -467,6 +470,28 @@ function mapIn(id, host, opts = {}) {
 const dot = (ll, color, r = 7) => L.circleMarker(ll, { radius: r, color: '#0a0b0d', weight: 3, fillColor: color, fillOpacity: 1 });
 
 // ---------- Vistas ----------
+// Lejos de casa: si llegas con la gasolina que llevas y, si no, dónde repostar
+// Lo que la app ha aprendido de tus depósitos para repartir la gasolina entre trayectos
+function fuelModelCard(f) {
+  if (!f || !f.windows) return '';
+  const m = f.m || {};
+  return `<div class="pn pad col" style="gap:8px"><span class="k">Cómo reparte la gasolina</span>
+    ${f.windows < 3 ? `<p class="muted" style="margin:0">Con ${f.windows} depósito${f.windows === 1 ? '' : 's'} de lleno a lleno aún usa los valores de serie. Necesita 3.</p>`
+    : f.applied ? `<span style="font-size:14px">Aprendido de ${f.windows} depósitos: arrancar en frío cuenta como <b>${nf(m.cold, 1)} km</b> más, en ciudad lenta gastas <b>×${nf(m.slow, 2)}</b>, entre 25 y 45 km/h <b>×${nf(m.mid, 2)}</b> y por encima de 110 <b>×${nf(m.fast, 2)}</b>.</span>
+      <span style="font-size:12px;color:#7d858f">Con esto tus depósitos cuadran mejor entre sí (diferencia ${nf(f.cv_before, 1)} % → ${nf(f.cv_after, 1)} %).</span>`
+    : `<p class="muted" style="margin:0">Revisado con ${f.windows} depósitos: los valores de serie ya cuadran bien (diferencia ${nf(f.cv_before, 1)} %), así que se quedan.</p>`}
+  </div>`;
+}
+function homeTripCard(o) {
+  if (!o || !o.far || o.road_km == null) return '';
+  const col = o.ok ? C.ok : C.wa;
+  return `<div class="pn pad col" style="gap:8px;border-color:${col}">
+    <div class="row"><span class="k" style="color:${col}">⛽ Vuelta a ${esc((o.home || 'casa').toLowerCase())}</span><span style="font-size:12px;color:#7d858f">${nf(o.road_km)} km · ${nf(o.hours, 1)} h</span></div>
+    <span style="font-size:16px;font-weight:600">${o.ok ? `Llegas sin repostar, con un ${nf(o.arrive_pct)} % de depósito` : `No llegas: te faltan unos ${nf(o.short_km)} km`}</span>
+    ${o.ok ? '' : `<span style="font-size:14px">Reposta en los primeros <b>${nf(o.stop_by_km)} km</b>${o.stop_town ? ` (antes de ${esc(o.stop_town)})` : ''}. Con <b>${nf(o.litres_needed)} L</b> llegas con margen.</span>`}
+    <span style="font-size:12px;color:#7d858f">Llevas ${nf(o.fuel_pct)} % (~${nf(o.left_l, 1)} L). En autovía gastas ${nf(o.l100, 1)} l/100 → unos ${nf(o.range_km)} km${o.car_range_km != null ? ` (el coche dice ${nf(o.car_range_km)})` : ''}. Siempre con 50 km de reserva.</span>
+  </div>`;
+}
 function viewEstado(c) {
   const running = c.ignition !== 'off';
   const t = c.tyres || {};
@@ -1448,6 +1473,11 @@ function viewAjustes() {
     3. Añade <b>Leer texto</b> debajo.<br>
     4. Ponle de nombre <b>Cómo está el coche</b>. Di "Oye Siri, cómo está el coche".</p></details>
   </div>
+  <div class="pn pad col" style="gap:10px">
+    <span class="k">Tus lugares</span>
+    ${places.length ? places.map(p => `<div class="row" style="padding:6px 0;border-top:1px solid #1b1e22"><span class="col" style="gap:2px"><span style="font-size:15px;font-weight:600">${esc(p.name)}</span><span style="font-size:12px;color:#7d858f">radio ${nf(Math.round(Math.max(p.r || 0.4, p.rl || 0) * 1000))} m${p.rl ? ' · aprendido de dónde aparcas' : ''}</span></span><button type="button" class="tag" data-pdel="${esc(p.name)}" style="min-height:34px;padding:0 12px;background:none;color:${C.bad}">Quitar</button></div>`).join('') : '<p class="muted" style="margin:0">Aún no tienes lugares. Guárdalos desde Estado → Aparcado.</p>'}
+    ${placeSug && placeSug.length ? `<span class="k" style="margin-top:6px">Sitios donde aparcas a menudo</span>${placeSug.map((q, i) => `<div class="row" style="padding:6px 0;border-top:1px solid #1b1e22;gap:8px"><span class="col" style="gap:2px;min-width:0"><span style="font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis">${esc(q.name || (q.lat + ', ' + q.lon))}</span><span style="font-size:12px;color:#7d858f">${q.times} veces · última ${esc(dayLabel(q.last))}</span></span><span style="display:flex;gap:6px"><button type="button" class="tag" data-psave="${i}" style="min-height:34px;padding:0 12px;color:#0a0b0d;background:${C.ac};border-color:${C.ac}">Guardar</button><button type="button" class="tag" data-pdis="${i}" style="min-height:34px;padding:0 10px;background:none;color:#c9ced4">✕</button></span></div>`).join('')}` : ''}
+  </div>
   ${notifP ? `<form class="pn pad col" id="notifForm" style="gap:10px">
     <span class="k">Qué avisos quieres</span>
     ${notifP.cats.map(c => `<label style="display:flex;flex-direction:row;align-items:center;justify-content:flex-start;gap:12px;font:400 15px var(--body);text-align:left;text-transform:none;letter-spacing:0;color:var(--tx)">
@@ -1726,10 +1756,10 @@ function render() {
   if (offlineSince && !error) html += `<div class="alert" style="background:#1a1e23;color:#c9ced4;border-color:#2a2f36">📡 Sin conexión con el servidor · enseñando lo último que había (${dayLabel(offlineSince).toLowerCase()} ${hm(offlineSince)})</div>`;
   const wait = '<div class="pn pad"><p class="muted">Conectando con el coche…</p></div>';
   if (tab === 'ajustes') html += viewAjustes();
-  else if (tab === 'estado') html += live ? viewEstado(live) : error ? '' : wait;
+  else if (tab === 'estado') html += live ? homeTripCard(homeTr) + viewEstado(live) : error ? '' : wait;
   else if (tab === 'motor') html += live ? viewMotor(live) : error ? '' : wait;
   else if (tab === 'viajes') html += viewViajes();
-  else if (tab === 'datos') html += viewDatos();
+  else if (tab === 'datos') html += viewDatos() + fuelModelCard(fuelModel);
   else if (tab === 'taller') html += viewTaller();
   const main = $('#main');
   main.classList.toggle('anim', animate);
@@ -2186,6 +2216,21 @@ function bindSheet() {
     try { places = (await api('/api/places', { method: 'POST', body: JSON.stringify({ name }) })).places; loaded.trips = 0; flash('Lugar guardado: ' + name); }
     catch (e) { error = e.message; render(); }
   };
+  document.querySelectorAll('[data-psave]').forEach(b => b.onclick = async () => {
+    const q = placeSug[+b.dataset.psave]; if (!q) return;
+    const name = prompt('Nombre para este sitio:', ''); if (!name) return;
+    try { places = (await api('/api/places', { method: 'POST', body: JSON.stringify({ name, lat: q.lat, lon: q.lon }) })).places; placeSug.splice(+b.dataset.psave, 1); loaded.trips = 0; flash('Lugar guardado: ' + name); render(); }
+    catch (e) { error = e.message; render(); }
+  });
+  document.querySelectorAll('[data-pdis]').forEach(b => b.onclick = async () => {
+    const q = placeSug[+b.dataset.pdis]; if (!q) return;
+    try { placeSug = (await api('/api/places/suggest', { method: 'POST', body: JSON.stringify({ lat: q.lat, lon: q.lon }) })).suggestions; render(); } catch (e) { error = e.message; render(); }
+  });
+  document.querySelectorAll('[data-pdel]').forEach(b => b.onclick = async () => {
+    if (!confirm('¿Quitar el lugar «' + b.dataset.pdel + '»?')) return;
+    try { places = (await api('/api/places', { method: 'POST', body: JSON.stringify({ delete: b.dataset.pdel }) })).places; loaded.trips = 0; loaded.placesug = 0; flash('Lugar quitado'); render(); }
+    catch (e) { error = e.message; render(); }
+  });
   const xd = $('#xDelete'); if (xd) xd.onclick = async () => {
     try { expenses = await api('/api/expenses', { method: 'POST', body: JSON.stringify({ delete: sheet.item.id }) }); sheet = null; flash('Gasto borrado'); }
     catch (e) { error = e.message; sheet = null; render(); }
