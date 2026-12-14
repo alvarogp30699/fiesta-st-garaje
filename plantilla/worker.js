@@ -947,6 +947,7 @@ async function ingest(env, car, st) {
       }
     }
   }
+  if (nr && nr.lat != null) { try { await refuelZone(env, nr.ts, nr.lat, nr.lon); } catch (e) { console.error('zona repostaje', e); } }
   if (nr && !nr.done && nr.lat != null) {
     try {
       const type = await userFuelType(env);
@@ -1195,9 +1196,22 @@ async function fuelFactor(env) {
   return f > 0.7 && f < 1.3 ? f : 1;
 }
 
+// Precios de la zona el día que repostas (10 km a la redonda): para saber si pagaste barato
+async function refuelZone(env, ts, lat, lon) {
+  const type = await userFuelType(env);
+  const { list } = await fuelStationsNear(env, lat, lon);
+  const near = list.map(s => ({ ...s, km: distKm(lat, lon, s.lat, s.lon), p: s['p' + type] })).filter(s => s.p && s.km <= 10);
+  if (near.length < 3) return null;
+  const min = near.reduce((a, b) => b.p < a.p ? b : a);
+  const z = { type, n: near.length, avg: round(near.reduce((a, b) => a + b.p, 0) / near.length, 3), min: min.p, min_name: titleCase(min.name || '') };
+  await env.DB.prepare('INSERT OR REPLACE INTO kv VALUES (?, ?)').bind('rzone_' + ts, JSON.stringify(z)).run();
+  return z;
+}
 async function getRefuels(env) {
   const { results } = await env.DB.prepare('SELECT * FROM refuels ORDER BY ts').all();
   const ff = await fuelFactor(env);
+  const zones = {};
+  try { const { results: zr } = await env.DB.prepare("SELECT k, v FROM kv WHERE k LIKE 'rzone_%'").all(); for (const z of zr) zones[z.k] = JSON.parse(z.v); } catch (e) {}
   let totalUsed = 0, totalKm = 0;
   const list = results.map((r, i) => {
     const p = results[i - 1];
@@ -1211,8 +1225,13 @@ async function getRefuels(env) {
       if (km > 20 && r.fuel_before != null && p.fuel_after != null) { l100 = round((used / km) * 100, 1); totalUsed += used; totalKm += km; }
     }
     const price_l = r.price_total && r.litres ? round(r.price_total / r.litres, 3) : r.price_l ?? null;
-    return { ...r, km, l100, price_l };
+    const zone = zones['rzone_' + r.ts] || null;
+    const saved = zone && price_l && r.litres ? round((zone.avg - price_l) * r.litres, 2) : null;
+    return { ...r, km, l100, price_l, zone, saved };
   }).reverse();
+  const y0 = Date.UTC(new Date().getUTCFullYear(), 0, 1);
+  const sv = list.filter(r => r.saved != null && r.ts >= y0);
+  const savings = sv.length ? { year_eur: round(sv.reduce((a, r) => a + r.saved, 0), 2), refuels: sv.length } : null;
   // Depósito actual: lo más fiable para el consumo (muchos km, sin el error del aforador en trayectos cortos)
   let tank = null;
   const last = results[results.length - 1];
@@ -1274,7 +1293,7 @@ async function getRefuels(env) {
         eur_month: round(c.eur / days * 30, 2), eur_km: c.km ? round(c.eur / c.km * 100, 1) : null }));
     }
   } catch (e) { console.error('split', e); }
-  return { refuels: list, avg_l100: totalKm ? round((totalUsed / totalKm) * 100, 1) : null, tank_l: TANK_L, tank, prev_tank,
+  return { refuels: list, savings, avg_l100: totalKm ? round((totalUsed / totalKm) * 100, 1) : null, tank_l: TANK_L, tank, prev_tank,
     spread98, extra98_year: round(extra98_year, 2), l98_year: round(l98_year, 1), split };
 }
 
@@ -1501,9 +1520,14 @@ async function smoothOpenTank(env) {
   const q = await env.DB.prepare('SELECT SUM(fuel_used_l) l, SUM(km) km FROM trips WHERE COALESCE(track, 0) = 0 AND fuel_used_l > 0 AND km >= 3 AND start_ts > ? AND start_ts < ?').bind(Date.now() - 60 * 864e5, r.ts).first();
   const ref = q && q.km > 50 ? q.l / q.km * 100 : 7.5;
   // Con el depósito casi lleno el aforador aún no ha empezado a bajar de verdad: se usa tu consumo medio
-  let total = snap && snap.fuel_pct < 92 ? (r.fuel_after - snap.fuel_pct) / 100 * TANK_L * ff : kmSum * ref / 100;
+  // Con el depósito muy lleno el aforador se queda en el 100 % muchos km: se mezcla con tu consumo medio y se va
+  // confiando más en el aforador a medida que baja (del todo a partir de 40 puntos gastados)
+  const byAvg = kmSum * ref / 100;
+  const drop = snap ? Math.max(0, r.fuel_after - snap.fuel_pct) : 0;
+  const w = snap && snap.fuel_pct < 99 ? Math.min(1, drop / 40) : 0;
+  let total = w * (drop / 100 * TANK_L * ff) + (1 - w) * byAvg;
   const l100 = total / kmSum * 100;
-  if (!(l100 > ref * 0.6 && l100 < ref * 1.6)) total = kmSum * ref / 100; // lectura rara: mejor la media
+  if (!(l100 > ref * 0.6 && l100 < ref * 1.6)) total = byAvg; // lectura rara: mejor la media
   const w = await fuelWeights(env, tr, total / kmSum * 100);
   const ws = w.reduce((a, b) => a + b, 0);
   await env.DB.batch(tr.map((t, i) => env.DB.prepare('UPDATE trips SET fuel_used_l = ? WHERE id = ?').bind(round(total * w[i] / ws, 2), t.id)));
@@ -2648,8 +2672,10 @@ async function homeTrip(env) {
     await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('home_route', ?)").bind(JSON.stringify(rt)).run();
   }
   const range = Math.round(left / l100 * 100), RESERVE = 50;
+  let since = null;
+  try { const os = (await outings(env)).outings; const lt = await env.DB.prepare('SELECT id FROM trips ORDER BY start_ts DESC LIMIT 1').first(); const og = os.find(x => lt && (x.ids || []).includes(lt.id)); if (og) since = og.start_ts; } catch (e) {}
   const o = { far: true, home: home.name, road_km: rt.km, hours: rt.h, fuel_pct: Math.round(fs.fuel_pct), left_l: round(left, 1), l100: round(l100, 1),
-    range_km: range, car_range_km: fs.rk != null ? Math.round(fs.rk) : null, key };
+    range_km: range, car_range_km: fs.rk != null ? Math.round(fs.rk) : null, key, since };
   if (range - RESERVE >= rt.km) { o.ok = true; o.arrive_pct = Math.max(0, Math.round((left - rt.km * l100 / 100) / (TANK_L * ff) * 100)); return o; }
   o.ok = false; o.short_km = Math.round(rt.km - (range - RESERVE));
   const stop = Math.max(0, range - RESERVE - 10);
@@ -2658,6 +2684,26 @@ async function homeTrip(env) {
   o.stop_by_km = Math.round(stop);
   o.stop_town = stop > 5 ? await geoTown(env, at[0], at[1]).catch(() => null) : null;
   o.litres_needed = Math.ceil(rt.km * l100 / 100 + 5 - left);
+  // Gasolinera más barata a menos de 2 km de la ruta, en los últimos 80 km antes de quedarte justo
+  try {
+    const type = await userFuelType(env);
+    const win = []; let a2 = 0;
+    for (let i = 1; i < rt.c.length; i++) { a2 += distKm(rt.c[i - 1][0], rt.c[i - 1][1], rt.c[i][0], rt.c[i][1]); if (a2 >= stop - 80 && a2 <= stop + 5) win.push([...rt.c[i], a2]); }
+    // puntos intermedios cada ~5 km para no saltarse gasolineras entre dos vértices de la ruta
+    const dense = [];
+    for (let i = 1; i < win.length; i++) { const [la0, lo0] = win[i - 1], [la1, lo1, k1] = win[i]; const n = Math.max(1, Math.ceil(distKm(la0, lo0, la1, lo1) / 5)); for (let j = 1; j <= n; j++) dense.push([la0 + (la1 - la0) * j / n, lo0 + (lo1 - lo0) * j / n, k1]); }
+    if (win.length) dense.unshift(win[0]);
+    if (dense.length) {
+      const { list } = await fuelStationsNear(env, at[0], at[1]);
+      let best = null;
+      for (const st of list) {
+        const pr = st['p' + type]; if (!pr) continue;
+        let md = 9, kk = 0; for (const q of dense) { const d = distKm(st.lat, st.lon, q[0], q[1]); if (d < md) { md = d; kk = q[2]; } }
+        if (md <= 2 && (!best || pr < best.price)) best = { name: titleCase(st.name || ''), town: titleCase(st.town || ''), price: pr, km_along: Math.round(kk), off_km: round(md, 1), type };
+      }
+      o.station = best;
+    }
+  } catch (e) { /* sin precios */ }
   return o;
 }
 async function homeTripPush(env) {
@@ -2665,11 +2711,14 @@ async function homeTripPush(env) {
   if (st.trip || !st.parked || Date.now() - st.parked.ts < 20 * 60e3) return;
   const o = await homeTrip(env);
   if (!o.far || o.ok !== false) return;
-  const done = await env.DB.prepare("SELECT v FROM kv WHERE k = 'home_push'").first();
-  if (done && done.v === o.key) return;
-  await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('home_push', ?)").bind(o.key).run();
+  // Un aviso por escapada; otro solo si desde entonces la gasolina ha bajado 20 puntos más
+  const prev = await kvJson(env, 'home_push');
+  const sess = o.since || o.key;
+  if (prev && prev.sess === sess && !(prev.pct - o.fuel_pct >= 20)) return;
+  await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('home_push', ?)").bind(JSON.stringify({ sess, pct: o.fuel_pct, at: Date.now() })).run();
   await sendPushAll(env, { title: '⛽ Para volver a ' + o.home.toLowerCase(), url: '#estado', tag: 'home_trip',
-    body: `Son ${fmt(o.road_km)} km y te da para unos ${fmt(o.range_km)}. Reposta en los primeros ${fmt(o.stop_by_km)} km${o.stop_town ? ` (antes de ${o.stop_town})` : ''}: con ${fmt(o.litres_needed)} L llegas con margen.` });
+    body: `Son ${fmt(o.road_km)} km y te da para unos ${fmt(o.range_km)}. Reposta en los primeros ${fmt(o.stop_by_km)} km${o.stop_town ? ` (antes de ${o.stop_town})` : ''}: con ${fmt(o.litres_needed)} L llegas con margen.` +
+      (o.station ? ` La más barata por ahí: ${o.station.name} a ${fmt(o.station.price, 3)} €/L.` : '') });
 }
 
 async function savePlace(env, b) {
@@ -2750,11 +2799,22 @@ async function outings(env, id) {
       top_speed: Math.max(...g.trips.map(t => t.max_speed || 0)) || null, ids: g.trips.map(t => t.id) };
     if (id && o.id === id) {
       o.list = g.trips.map(t => ({ id: t.id, start_ts: t.start_ts, end_ts: t.end_ts, km: t.km, track: t.track, circuit: t.circuit,
+        l: t.fuel_used_l != null ? round(t.fuel_used_l, 2) : null, eur: t.fuel_used_l != null ? round(t.fuel_used_l * price(t.start_ts), 2) : null, drive_s: t.duration_s || 0,
         legs: (() => { try { const p = t.path ? JSON.parse(t.path) : null; if (p && p.legs) return p.legs.map(l => l.c); } catch (e) {} return [t.pts.map(q => [q[0], q[1]])]; })() }));
       const gc = await geoCached(env, o.list.flatMap((t, i) => { const p = g.trips[i].pts; return p.length ? [p[0], p[p.length - 1]] : []; }));
       const places = await getPlaces(env);
       o.list.forEach((t, i) => { const p = g.trips[i].pts; if (!p.length) return; const a = p[0], b = p[p.length - 1];
         t.from = placeAt(a[0], a[1], places) || gc[geoKey(a[0], a[1])] || null; t.to = placeAt(b[0], b[1], places) || gc[geoKey(b[0], b[1])] || null; });
+      // Varios días: el sitio donde acaba el último trayecto de cada día es donde duermes; el que más se repite es la base
+      const dayOf = ts => new Date(ts + tzOff(ts)).toISOString().slice(0, 10);
+      const days = [...new Set(o.list.map(t => dayOf(t.start_ts)))];
+      if (days.length > 1) {
+        const nights = {};
+        days.slice(0, -1).forEach(d => { const lt = [...o.list.keys()].filter(i => dayOf(o.list[i].start_ts) === d).pop(); const p = g.trips[lt].pts.slice(-1)[0]; if (p) { const k = p[0].toFixed(2) + ',' + p[1].toFixed(2); (nights[k] = nights[k] || { n: 0, p, name: o.list[lt].to }).n++; } });
+        const b = Object.values(nights).sort((x, y) => y.n - x.n)[0];
+        if (b) o.base = { name: b.name, nights: b.n, lat: b.p[0], lon: b.p[1] };
+        o.days = days.length;
+      }
       return o;
     }
     out.push(o);
@@ -2866,6 +2926,15 @@ async function fixMaxSpeed(env, t) {
 }
 
 async function pathBackfill(env) {
+  if (!(await env.DB.prepare("SELECT 1 FROM kv WHERE k = 'rzone_v1'").first())) { // precios de zona de los repostajes de estos días
+    await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('rzone_v1', '1')").run();
+    const { results } = await env.DB.prepare('SELECT ts FROM refuels WHERE ts > ?').bind(Date.now() - 4 * 864e5).all();
+    for (const x of results) {
+      const sn = await env.DB.prepare("SELECT data FROM snapshots WHERE ts <= ? AND json_extract(data, '$.location.lat') IS NOT NULL ORDER BY ts DESC LIMIT 1").bind(x.ts + 60e3).first();
+      const loc = sn && JSON.parse(sn.data).location;
+      if (loc) { try { await refuelZone(env, x.ts, loc.lat, loc.lon); } catch (e) {} }
+    }
+  }
   if (!(await env.DB.prepare("SELECT 1 FROM kv WHERE k = 'detour_v1'").first())) { // rutas ya hechas con rodeos: se rehacen
     const { results } = await env.DB.prepare('SELECT id, path FROM trips WHERE path IS NOT NULL').all();
     for (const x of results) {
@@ -3507,7 +3576,7 @@ async function nearbyFuel(env, qs) {
   if (qs.get('type')) await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('fuel_type', ?)").bind(type).run(); // la que usas, para los precios automáticos
   let lat = parseFloat(qs.get('lat')), lon = parseFloat(qs.get('lon'));
   if (isNaN(lat) || isNaN(lon)) {
-    const last = await env.DB.prepare('SELECT data FROM snapshots ORDER BY ts DESC LIMIT 1').first();
+    const last = await env.DB.prepare("SELECT data FROM snapshots WHERE json_extract(data, '$.location.lat') IS NOT NULL ORDER BY ts DESC LIMIT 1").first();
     const loc = last && JSON.parse(last.data).location;
     if (!loc) throw httpError('No hay ubicación para buscar gasolineras', 400);
     lat = loc.lat; lon = loc.lon;
