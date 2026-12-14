@@ -1494,6 +1494,15 @@ async function learnFuelModel(env) {
     out.cv_before = round(score(FM_DEF, false) * 100, 1); out.cv_after = round(score(best, false) * 100, 1); out.m = best;
     out.applied = best !== FM_DEF && out.cv_after < out.cv_before * 0.85;
   }
+  // Consumo base (l/100 por km equivalente) de tus depósitos cerrados: sirve para estimar cuando el aforador no ayuda
+  if (wins.length) {
+    const ids = wins.flatMap(w => w.tr.map(t => t.id));
+    const { results: pe } = await env.DB.prepare('SELECT id, (SELECT MAX(end_ts) FROM trips t2 WHERE t2.end_ts <= trips.start_ts) pe FROM trips WHERE id IN (' + ids.join(',') + ')').all();
+    const prev = {}; for (const x of pe) prev[x.id] = x.pe;
+    const m = out.applied ? out.m : FM_DEF;
+    const L = wins.reduce((a, w) => a + w.L, 0), E = wins.reduce((a, w) => a + w.tr.reduce((s, t) => s + kmEquiv(t, prev[t.id], m), 0), 0);
+    if (E > 100) out.base = round(L / E * 100, 2);
+  }
   await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('fuel_model', ?)").bind(JSON.stringify(out)).run();
   FM = out.applied ? out.m : null;
   return out;
@@ -1522,7 +1531,14 @@ async function smoothOpenTank(env) {
   // Con el depósito casi lleno el aforador aún no ha empezado a bajar de verdad: se usa tu consumo medio
   // Con el depósito muy lleno el aforador se queda en el 100 % muchos km: se mezcla con tu consumo medio y se va
   // confiando más en el aforador a medida que baja (del todo a partir de 40 puntos gastados)
-  const byAvg = kmSum * ref / 100;
+  // Lo esperable sin aforador: cada trayecto según su tipo (ciudad, carretera, arranques en frío) con tu consumo base
+  const fmk = await kvJson(env, 'fuel_model');
+  let byAvg = kmSum * ref / 100;
+  if (fmk && fmk.base > 3 && fmk.base < 20) {
+    const pe = await env.DB.prepare('SELECT id, (SELECT MAX(end_ts) FROM trips t2 WHERE t2.end_ts <= trips.start_ts) pe FROM trips WHERE id IN (' + tr.map(t => t.id).join(',') + ')').all();
+    const pm = {}; for (const x of pe.results) pm[x.id] = x.pe;
+    byAvg = tr.reduce((a, t) => a + kmEquiv(t, pm[t.id], FM || FM_DEF) * fmk.base / 100, 0);
+  }
   const drop = snap ? Math.max(0, r.fuel_after - snap.fuel_pct) : 0;
   const w = snap && snap.fuel_pct < 99 ? Math.min(1, drop / 40) : 0;
   let total = w * (drop / 100 * TANK_L * ff) + (1 - w) * byAvg;
