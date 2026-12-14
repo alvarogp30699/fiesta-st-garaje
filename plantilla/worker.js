@@ -1507,12 +1507,12 @@ async function learnFuelModel(env) {
   FM = out.applied ? out.m : null;
   return out;
 }
-async function fuelWeights(env, tr, avg) {
+async function fuelWeights(env, tr, avg, noGauge) {
   const prevEnd = {};
   const { results: pe } = await env.DB.prepare('SELECT id, start_ts, (SELECT MAX(end_ts) FROM trips t2 WHERE t2.end_ts <= trips.start_ts) pe FROM trips WHERE id IN (' + tr.map(t => t.id).join(',') + ')').all();
   for (const x of pe) prevEnd[x.id] = x.pe;
   return tr.map(t => {
-    if (t.track || t.km >= 40) { const g = t.fuel_used_l > 0 ? t.fuel_used_l / t.km * 100 : avg; return t.km * Math.min(avg * 1.6, Math.max(avg * 0.6, g)); }
+    if (t.track || (t.km >= 40 && !noGauge)) { const g = t.fuel_used_l > 0 ? t.fuel_used_l / t.km * 100 : avg; return t.km * Math.min(avg * 1.6, Math.max(avg * 0.6, g)); }
     return kmEquiv(t, prevEnd[t.id], FM || FM_DEF) * avg;
   });
 }
@@ -1544,7 +1544,8 @@ async function smoothOpenTank(env) {
   let total = wg * (drop / 100 * TANK_L * ff) + (1 - wg) * byAvg;
   const l100 = total / kmSum * 100;
   if (!(l100 > ref * 0.6 && l100 < ref * 1.6)) total = byAvg; // lectura rara: mejor la media
-  const w = await fuelWeights(env, tr, total / kmSum * 100);
+  // Mientras el aforador sigue alto, tampoco vale la lectura de cada viaje largo: todos por el modelo
+  const w = await fuelWeights(env, tr, total / kmSum * 100, wg < 1);
   const ws = w.reduce((a, b) => a + b, 0);
   await env.DB.batch(tr.map((t, i) => env.DB.prepare('UPDATE trips SET fuel_used_l = ? WHERE id = ?').bind(round(total * w[i] / ws, 2), t.id)));
   return { trips: tr.length, l100: round(total / kmSum * 100, 2) };
@@ -2943,8 +2944,10 @@ async function fixMaxSpeed(env, t) {
 
 async function pathBackfill(env) {
   if (!(await env.DB.prepare("SELECT 1 FROM kv WHERE k = 'rzone_v2'").first())) { // precios de zona de los repostajes de estos días
-    await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('rzone_v2', '1')").run();
-    const { results } = await env.DB.prepare('SELECT ts FROM refuels WHERE ts > ?').bind(Date.now() - 6 * 864e5).all();
+    const { results } = await env.DB.prepare("SELECT ts FROM refuels WHERE ts > ? AND 'rzone_' || ts NOT IN (SELECT k FROM kv)").bind(Date.now() - 6 * 864e5).all();
+    const tries = Number(((await env.DB.prepare("SELECT v FROM kv WHERE k = 'rzone_tries'").first()) || {}).v || 0) + 1;
+    await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('rzone_tries', ?)").bind(String(tries)).run();
+    if (!results.length || tries >= 30) await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('rzone_v2', '1')").run();
     for (const x of results) {
       const sn = await env.DB.prepare("SELECT data FROM snapshots WHERE ts <= ? AND json_extract(data, '$.location.lat') IS NOT NULL ORDER BY ts DESC LIMIT 1").bind(x.ts + 60e3).first();
       const loc = sn && JSON.parse(sn.data).location;
