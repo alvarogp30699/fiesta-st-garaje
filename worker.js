@@ -1229,8 +1229,8 @@ async function getRefuels(env) {
     const saved = zone && price_l && r.litres ? round((zone.avg - price_l) * r.litres, 2) : null;
     return { ...r, km, l100, price_l, zone, saved };
   }).reverse();
-  const y0 = Date.UTC(new Date().getUTCFullYear(), 0, 1);
-  const sv = list.filter(r => r.saved != null && r.ts >= y0);
+  const yStart = Date.UTC(new Date().getUTCFullYear(), 0, 1);
+  const sv = list.filter(r => r.saved != null && r.ts >= yStart);
   const savings = sv.length ? { year_eur: round(sv.reduce((a, r) => a + r.saved, 0), 2), refuels: sv.length } : null;
   // Depósito actual: lo más fiable para el consumo (muchos km, sin el error del aforador en trayectos cortos)
   let tank = null;
@@ -1540,8 +1540,8 @@ async function smoothOpenTank(env) {
     byAvg = tr.reduce((a, t) => a + kmEquiv(t, pm[t.id], FM || FM_DEF) * fmk.base / 100, 0);
   }
   const drop = snap ? Math.max(0, r.fuel_after - snap.fuel_pct) : 0;
-  const w = snap && snap.fuel_pct < 99 ? Math.min(1, drop / 40) : 0;
-  let total = w * (drop / 100 * TANK_L * ff) + (1 - w) * byAvg;
+  const wg = snap && snap.fuel_pct < 99 ? Math.min(1, drop / 40) : 0;
+  let total = wg * (drop / 100 * TANK_L * ff) + (1 - wg) * byAvg;
   const l100 = total / kmSum * 100;
   if (!(l100 > ref * 0.6 && l100 < ref * 1.6)) total = byAvg; // lectura rara: mejor la media
   const w = await fuelWeights(env, tr, total / kmSum * 100);
