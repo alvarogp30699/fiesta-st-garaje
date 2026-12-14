@@ -486,9 +486,11 @@ function homeTripCard(o) {
   if (!o || !o.far || o.road_km == null) return '';
   const col = o.ok ? C.ok : C.wa;
   return `<div class="pn pad col" style="gap:8px;border-color:${col}">
+    ${o.since ? `<span style="font-size:13px;color:#c9ced4">🧭 De escapada desde el ${esc(new Date(o.since).toLocaleDateString('es-ES', { weekday: 'long', day: 'numeric' }))} · ${nf(Math.max(1, Math.ceil((Date.now() - o.since) / 864e5)))} días</span>` : ''}
     <div class="row"><span class="k" style="color:${col}">⛽ Vuelta a ${esc((o.home || 'casa').toLowerCase())}</span><span style="font-size:12px;color:#7d858f">${nf(o.road_km)} km · ${nf(o.hours, 1)} h</span></div>
     <span style="font-size:16px;font-weight:600">${o.ok ? `Llegas sin repostar, con un ${nf(o.arrive_pct)} % de depósito` : `No llegas: te faltan unos ${nf(o.short_km)} km`}</span>
     ${o.ok ? '' : `<span style="font-size:14px">Reposta en los primeros <b>${nf(o.stop_by_km)} km</b>${o.stop_town ? ` (antes de ${esc(o.stop_town)})` : ''}. Con <b>${nf(o.litres_needed)} L</b> llegas con margen.</span>`}
+    ${!o.ok && o.station ? `<span style="font-size:14px">⛽ La más barata en ese tramo: <b>${esc(o.station.name)}</b>${o.station.town ? ' (' + esc(o.station.town) + ')' : ''} a <b>${nf(o.station.price, 3)} €/L</b> · km ${nf(o.station.km_along)} de la ruta${o.station.off_km >= 0.5 ? `, a ${nf(o.station.off_km, 1)} km de la autovía` : ''}.</span>` : ''}
     <span style="font-size:12px;color:#7d858f">Llevas ${nf(o.fuel_pct)} % (~${nf(o.left_l, 1)} L). En autovía gastas ${nf(o.l100, 1)} l/100 → unos ${nf(o.range_km)} km${o.car_range_km != null ? ` (el coche dice ${nf(o.car_range_km)})` : ''}. Siempre con 50 km de reserva.</span>
   </div>`;
 }
@@ -869,16 +871,23 @@ const outTitle = o => o.town || (o.place || '').split(', ').pop() || 'Escapada';
 const outDays = o => { const a = new Date(o.start_ts), b = new Date(o.end_ts), f = d => d.toLocaleDateString('es-ES', { day: 'numeric', month: 'short' });
   return a.toDateString() === b.toDateString() ? f(a) : f(a) + ' – ' + f(b); };
 function viewOuting(o) {
-  const rows = (o.list || []).map(t => `<button class="li" data-trip="${t.id}" style="grid-template-columns:44px 1fr auto">
+  const row = t => `<button class="li" data-trip="${t.id}" style="grid-template-columns:44px 1fr auto">
     <span class="m" style="font-size:13px;color:#7d858f;font-weight:600">${hm(t.start_ts)}</span>
     <span style="font-size:15px;font-weight:600">${t.track ? '🏁 ' + esc(t.circuit || 'Circuito') : `${esc(t.from || '…')} → ${esc(t.to || '…')}`}</span>
-    <span class="m" style="font-size:16px;font-weight:700">${nf(t.km, 0)} km</span></button>`).join('');
+    <span class="m" style="font-size:16px;font-weight:700">${nf(t.km, 0)} km</span></button>`;
+  // Escapada de varios días: agrupada por día con sus km y su gasolina
+  const byDay = [];
+  for (const t of o.list || []) { const d = new Date(t.start_ts).toDateString(); let g = byDay[byDay.length - 1]; if (!g || g.d !== d) { g = { d, ts: t.start_ts, list: [] }; byDay.push(g); } g.list.push(t); }
+  const rows = byDay.length > 1 ? byDay.map(g => { const km = g.list.reduce((a, t) => a + (t.km || 0), 0), eur = g.list.reduce((a, t) => a + (t.eur || 0), 0);
+    return `<div class="row" style="padding:12px 0 4px;border-top:1px solid #1b1e22"><span class="k">${esc(new Date(g.ts).toLocaleDateString('es-ES', { weekday: 'long', day: 'numeric', month: 'short' }))}</span><span style="font-size:12px;color:#7d858f">${nf(km)} km · ${nf(eur, 2)} €</span></div>${g.list.map(row).join('')}`; }).join('')
+    : (o.list || []).map(row).join('');
   return `<div class="pn" style="overflow:hidden;position:relative"><div id="outMapHost" class="map"></div></div>
   <div class="g3">${kv('Km', nf(o.km))}${kv('Al volante', clock(o.drive_s))}${kv('Gasolina', nf(o.cost_eur, 2), '€')}</div>
   <div class="pn" style="padding:4px 16px">
     <div class="row" style="padding:10px 0"><span class="k">Consumo</span><span class="m" style="font-size:18px;font-weight:700">${o.l100 != null ? nf(o.l100, 1) + ' l/100 · ' + nf(o.fuel_l, 1) + ' L' : '—'}</span></div>
     <div class="row" style="padding:10px 0;border-top:1px solid #1b1e22"><span class="k">Lo más lejos</span><span class="m" style="font-size:15px;font-weight:600;text-align:right">${o.place ? esc(o.place) + ' · ' : ''}${nf(o.far_km)} km de casa</span></div>
     ${o.max_alt != null ? `<div class="row" style="padding:10px 0;border-top:1px solid #1b1e22"><span class="k">Altura máxima</span><span class="m" style="font-size:18px;font-weight:700">${nf(o.max_alt)} m${o.up >= 20 ? ` <span style="font-size:12px;color:#7d858f">· subiste ${nf(o.up)} m en total</span>` : ''}</span></div>` : ''}
+    ${o.days > 1 ? `<div class="row" style="padding:10px 0;border-top:1px solid #1b1e22"><span class="k">Días</span><span class="m" style="font-size:15px;font-weight:600;text-align:right">${nf(o.days)}${o.base && o.base.name ? ' · base en ' + esc(o.base.name) : ''}</span></div>` : ''}
     ${o.top_speed ? `<div class="row" style="padding:10px 0;border-top:1px solid #1b1e22"><span class="k">Punta</span><span class="m" style="font-size:18px;font-weight:700">${nf(o.top_speed)} km/h</span></div>` : ''}
   </div>
   <div class="pn" style="padding:4px 16px"><div class="k" style="padding:12px 0 4px">Trayectos</div>${rows}</div>
@@ -1117,7 +1126,8 @@ function viewDatos() {
     <button class="li" data-refuel="${r.ts}" style="grid-template-columns:1fr auto">
       <span class="col" style="gap:2px"><span style="font-size:15px;font-weight:600">${new Date(r.ts).toLocaleDateString('es-ES', { day: 'numeric', month: 'short' })}${r.station ? ' · ' + esc(r.station) : ''}${r.photo ? ' 📸' : ''}</span>
       <span style="font-size:12px;color:#7d858f"><span style="color:${(r.fuel || cfg.fuel) === '98' ? C.ac : '#9aa3ad'};font-weight:700">${r.fuel || cfg.fuel}</span> ·
-      ${r.extra98 ? `<span style="color:${C.ac}">+${nf(r.extra98, 2)} € vs 95</span> · ` : ''}${nf(r.odometer)} km${r.l100 ? ' · ' + nf(r.l100, 1) + ' l/100' : ''}</span></span>
+      ${r.extra98 ? `<span style="color:${C.ac}">+${nf(r.extra98, 2)} € vs 95</span> · ` : ''}${nf(r.odometer)} km${r.l100 ? ' · ' + nf(r.l100, 1) + ' l/100' : ''}</span>
+      ${r.saved != null ? `<span style="font-size:12px;color:${r.saved >= 0 ? C.ok : C.wa}">${r.saved >= 0 ? 'Ahorraste ' + nf(r.saved, 2) : 'Pagaste ' + nf(-r.saved, 2)} € ${r.saved >= 0 ? 'frente a' : 'más que'} la media de la zona (${nf(r.zone.avg, 3)})${r.zone.min < r.price_l - 0.005 ? ` · la más barata: ${esc(r.zone.min_name)} ${nf(r.zone.min, 3)}` : ' · era la más barata'}</span>` : ''}</span>
       <span class="col" style="gap:2px;align-items:flex-end"><span class="m" style="font-size:18px;font-weight:700">${r.litres != null ? nf(r.litres, 1) + ' L' : 'Lleno'}</span>
       <span style="font-size:12px;color:${r.price_total || r.price_l ? C.mu : C.ac}">${r.price_total ? nf(r.price_total, 2) + ' €' + (r.price_auto ? ' · estimado' : ' · ' + nf(r.price_l, 3) + ' €/L') : r.price_l ? nf(r.price_l, 3) + ' €/L' : 'Añadir precio'}</span></span>
     </button>`).join('') || '<p class="muted" style="padding:0 0 12px">Todavía no se ha detectado ningún repostaje.</p>';
@@ -1163,6 +1173,7 @@ function viewDatos() {
       ${lineChart(pts, 'fuel_pct', { min: 0, max: 100, fmt: v => nf(v), color: C.ac, label: 'Nivel del depósito' })}</div>
     <div class="row" style="padding:12px 0"><span class="k">Repostajes</span><button class="m" id="copyCsv" style="background:none;border:0;color:${C.ac};font-size:12px;font-weight:600;letter-spacing:.08em;min-height:36px">COPIAR CSV</button></div>
     <label class="btn sec" for="pumpFile" data-pump="" style="margin-bottom:8px;width:100%">📸 Foto del surtidor</label>
+    ${refuels.savings ? `<div class="row" style="padding:10px 0 4px"><span class="k">Ahorro repostando este año</span><span class="m" style="font-size:18px;font-weight:700;color:${refuels.savings.year_eur >= 0 ? C.ok : C.wa}">${refuels.savings.year_eur >= 0 ? '+' : '−'}${nf(Math.abs(refuels.savings.year_eur), 2)} €</span></div><p class="muted" style="margin:0 0 6px;font-size:12px">Frente a la media de las gasolineras a 10 km el día que repostaste (${refuels.savings.refuels} repostaje${refuels.savings.refuels > 1 ? 's' : ''} con datos).</p>` : ''}
     ${rows}
     ${refuels.extra98_year > 0 ? `<p class="muted" style="margin:4px 0 12px">La 98 este año: <b style="color:var(--tx)">${nf(refuels.l98_year, 0)} L</b>, unos <b style="color:${C.ac}">${nf(refuels.extra98_year, 2)} €</b> más que si hubieras puesto 95 (ahora en tu zona la 98 va ${nf(refuels.spread98 * 100, 0)} cts/L más cara).</p>` : ''}
   </div>
