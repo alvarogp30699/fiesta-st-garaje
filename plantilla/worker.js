@@ -2942,13 +2942,14 @@ async function fixMaxSpeed(env, t) {
 }
 
 async function pathBackfill(env) {
-  if (!(await env.DB.prepare("SELECT 1 FROM kv WHERE k = 'rzone_v1'").first())) { // precios de zona de los repostajes de estos días
-    await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('rzone_v1', '1')").run();
-    const { results } = await env.DB.prepare('SELECT ts FROM refuels WHERE ts > ?').bind(Date.now() - 4 * 864e5).all();
+  if (!(await env.DB.prepare("SELECT 1 FROM kv WHERE k = 'rzone_v2'").first())) { // precios de zona de los repostajes de estos días
+    await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('rzone_v2', '1')").run();
+    const { results } = await env.DB.prepare('SELECT ts FROM refuels WHERE ts > ?').bind(Date.now() - 6 * 864e5).all();
     for (const x of results) {
       const sn = await env.DB.prepare("SELECT data FROM snapshots WHERE ts <= ? AND json_extract(data, '$.location.lat') IS NOT NULL ORDER BY ts DESC LIMIT 1").bind(x.ts + 60e3).first();
       const loc = sn && JSON.parse(sn.data).location;
-      if (loc) { try { await refuelZone(env, x.ts, loc.lat, loc.lon); } catch (e) {} }
+      if (loc) { try { const z = await refuelZone(env, x.ts, loc.lat, loc.lon); if (!z) await env.DB.prepare('INSERT OR REPLACE INTO kv VALUES (?, ?)').bind('rzone_err', 'pocas gasolineras ' + x.ts).run(); } catch (e) { await env.DB.prepare('INSERT OR REPLACE INTO kv VALUES (?, ?)').bind('rzone_err', String(e && e.message || e).slice(0, 200)).run(); } }
+      else await env.DB.prepare('INSERT OR REPLACE INTO kv VALUES (?, ?)').bind('rzone_err', 'sin ubicación ' + x.ts).run();
     }
   }
   if (!(await env.DB.prepare("SELECT 1 FROM kv WHERE k = 'detour_v1'").first())) { // rutas ya hechas con rodeos: se rehacen
