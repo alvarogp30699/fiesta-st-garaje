@@ -2780,8 +2780,14 @@ async function outings(env, id) {
     for (const q of pts) { const d = away(q[0], q[1]); if (d > far) { far = d; farPt = q; } }
     if (far < FAR_KM) {
       if (cur && t.start_ts - cur.end_ts < LINK_MS && !atHome(pts[0])) { cur.trips.push({ ...t, pts }); cur.end_ts = t.end_ts; used.add(t.id); if (atHome(pts[pts.length - 1])) cur = null; continue; }
+      // Al volver: mover el coche de casa al aparcamiento (o al revés) justo después también es parte de la escapada
+      if (cur && t.start_ts - cur.end_ts < 3600e3 && t.km < 3 && atHome(pts[0]) && atHome(pts[pts.length - 1])) { cur.trips.push({ ...t, pts }); cur.end_ts = t.end_ts; used.add(t.id); cur = null; continue; }
       cur = null; continue;
     }
+    // Si el coche se quedó aparcado lejos de casa y vuelve a salir desde allí, sigue siendo la misma escapada aunque pasen días
+    const last = groups.length ? groups[groups.length - 1] : null, lt = last && last.trips[last.trips.length - 1];
+    const lp = lt && lt.pts.length ? lt.pts[lt.pts.length - 1] : null;
+    if (lt && (!cur || t.start_ts - cur.end_ts > 30 * 3600e3) && i > 0 && results[i - 1].id === lt.id && lp && pts.length && away(lp[0], lp[1]) >= FAR_KM && distKm(lp[0], lp[1], pts[0][0], pts[0][1]) < 1) { cur = last; cur.end_ts = t.start_ts; }
     if (!cur || t.start_ts - cur.end_ts > 30 * 3600e3) {
       cur = { trips: [], far: 0 }; groups.push(cur);
       // trayectos cortos justo antes (sin haber vuelto a casa)
