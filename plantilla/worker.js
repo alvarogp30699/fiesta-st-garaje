@@ -861,7 +861,7 @@ function processCar(db, st, c, opts = {}) {
       // Trayecto corto: el aforador va a saltos y uno de 1-2 km puede salir a 30 l/100. Se acota entre la mitad y 2,2 veces
       // tu consumo medio (en frío gasta más, pero no tanto); al llenar el depósito se reparte con los litros reales.
       if (km < 10 && km > 0) usedL = Math.min(km * ref * 2.2 / 100, Math.max(km * ref * 0.5 / 100, usedL));
-      const pts = t.pts.slice();
+      const pts = dropStaleStart(t.pts.slice());
       if (c.location) pts.push([c.location.lat, c.location.lon, 0, c.data_ts || c.ts]);
       const end = c.location ? [c.location.lat, c.location.lon] : t.end;
       const sess = tripCircuit(t, pts, c);
@@ -870,7 +870,7 @@ function processCar(db, st, c, opts = {}) {
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .bind(t.start_ts, t.end_ts, t.start_odo, endOdo, km, dur, Math.round(km / (dur / 3600)), noLive ? null : t.max_speed,
           noLive ? null : t.max_rpm, Math.max(t.max_oil, c.oil_c ?? c.coolant_c ?? 0), noLive ? null : Math.round(t.thr / Math.max(1, t.n)), noLive ? null : Math.round((t.hi / Math.max(1, t.n)) * 100), round(usedL, 2),
-          t.start?.[0] ?? pts[0]?.[0] ?? null, t.start?.[1] ?? pts[0]?.[1] ?? null, end?.[0] ?? null, end?.[1] ?? null, JSON.stringify(pts), sess.track ? 1 : 0, sess.circuit));
+          pts.length && t.pts.length && pts[0] !== t.pts[0] ? pts[0][0] : t.start?.[0] ?? pts[0]?.[0] ?? null, pts.length && t.pts.length && pts[0] !== t.pts[0] ? pts[0][1] : t.start?.[1] ?? pts[0]?.[1] ?? null, end?.[0] ?? null, end?.[1] ?? null, JSON.stringify(pts), sess.track ? 1 : 0, sess.circuit));
     }
     st.trip = null;
     if (c.location) st.parked = { ts: c.ts, lat: c.location.lat, lon: c.location.lon };
@@ -1460,6 +1460,17 @@ function kmEquiv(t, prevEnd, m) {
   if (!prevEnd || t.start_ts - prevEnd > 2 * 3600e3) kmEq += m.cold;
   try { const e = t.elev ? JSON.parse(t.elev) : null; if (e && !e.none) kmEq += (e.up - 0.5 * e.down) / 100 * 1.5; } catch (e) {}
   return Math.max(t.km * 0.4, kmEq);
+}
+// Tras muchas horas parado, el coche a veces manda al arrancar la posición vieja (de donde estuvo antes): si para llegar
+// al punto siguiente habría que ir a una velocidad imposible, esa primera posición no vale
+function dropStaleStart(pts) {
+  // Se mira en los primeros puntos (la posición vieja puede repetirse un par de lecturas) el primer salto imposible
+  for (let i = 0; i < Math.min(5, pts.length - 2); i++) {
+    const a = pts[i], b = pts[i + 1], h = Math.max(1, (b[3] - a[3]) / 1000) / 3600;
+    const d = distKm(a[0], a[1], b[0], b[1]), v = Math.max(a[2] || 0, b[2] || 0, 30) + 30;
+    if (d > v * h * 1.5 + 1) return pts.slice(i + 1);
+  }
+  return pts;
 }
 async function kvJson(env, k) { const r = await env.DB.prepare('SELECT v FROM kv WHERE k = ?').bind(k).first(); try { return r ? JSON.parse(r.v) : null; } catch (e) { return null; } }
 // Aprende los km equivalentes con los depósitos de lleno a lleno: busca los valores con los que todos los depósitos
@@ -2756,7 +2767,7 @@ async function savePlace(env, b) {
 // ---------- Escapadas: trayectos seguidos lejos de tus sitios de siempre ----------
 const FAR_KM = 40;
 async function outings(env, id) {
-  const { results } = await env.DB.prepare('SELECT id, start_ts, end_ts, km, duration_s, fuel_used_l, max_speed, points, path, elev, track, circuit FROM trips ORDER BY start_ts').all();
+  const { results } = await env.DB.prepare('SELECT id, start_ts, end_ts, km, duration_s, fuel_used_l, max_speed, points, path, elev, track, circuit, start_odo, end_odo FROM trips ORDER BY start_ts').all();
   let homes = await getPlaces(env);
   if (!homes.length) { // sin lugares guardados: el sitio donde más veces aparcas
     const c = {};
@@ -2820,6 +2831,9 @@ async function outings(env, id) {
       drive_s: g.trips.reduce((a, t) => a + (t.duration_s || 0), 0), fuel_l: round(fuel, 1), cost_eur: round(cost, 2),
       l100: km ? round(fuel / km * 100, 1) : null, far_km: Math.round(g.far), place, town, max_alt: maxAlt, up: maxAlt != null ? up : null,
       top_speed: Math.max(...g.trips.map(t => t.max_speed || 0)) || null, ids: g.trips.map(t => t.id) };
+    // Km que marca el cuentakilómetros entre el primer y el último trayecto y que no salen en ningún trayecto (el coche no mandó datos)
+    { const f = g.trips[0], l = g.trips[g.trips.length - 1];
+      if (f.start_odo != null && l.end_odo != null) { const miss = Math.round(l.end_odo - f.start_odo - g.trips.reduce((a, t) => a + (t.km || 0), 0)); if (miss >= 3) o.missing_km = miss; } }
     if (id && o.id === id) {
       o.list = g.trips.map(t => ({ id: t.id, start_ts: t.start_ts, end_ts: t.end_ts, km: t.km, track: t.track, circuit: t.circuit,
         l: t.fuel_used_l != null ? round(t.fuel_used_l, 2) : null, eur: t.fuel_used_l != null ? round(t.fuel_used_l * price(t.start_ts), 2) : null, drive_s: t.duration_s || 0,
@@ -2949,8 +2963,19 @@ async function fixMaxSpeed(env, t) {
 }
 
 async function pathBackfill(env) {
+  if (!(await env.DB.prepare("SELECT 1 FROM kv WHERE k = 'stale_v1'").first())) { // viajes que empezaban con una posición vieja
+    await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('stale_v1', '1')").run();
+    const { results } = await env.DB.prepare('SELECT id, points FROM trips WHERE COALESCE(track, 0) = 0').all();
+    for (const x of results) {
+      let pts; try { pts = JSON.parse(x.points || '[]'); } catch (e) { continue; }
+      const n0 = pts.length, ok = dropStaleStart(pts);
+      if (ok.length === n0) continue;
+      await env.DB.prepare('UPDATE trips SET points = ?, start_lat = ?, start_lon = ?, path = NULL, elev = NULL WHERE id = ?').bind(JSON.stringify(ok), ok[0][0], ok[0][1], x.id).run();
+      await env.DB.prepare('DELETE FROM kv WHERE k = ?').bind('nopath_' + x.id).run();
+    }
+  }
   if (!(await env.DB.prepare("SELECT 1 FROM kv WHERE k = 'rzone_v2'").first())) { // precios de zona de los repostajes de estos días
-    const { results } = await env.DB.prepare("SELECT ts FROM refuels WHERE ts > ? AND 'rzone_' || ts NOT IN (SELECT k FROM kv)").bind(Date.now() - 6 * 864e5).all();
+    const { results } = await env.DB.prepare("SELECT ts FROM refuels WHERE ts > ? AND 'rzone_' || ts NOT IN (SELECT k FROM kv)").bind(Date.now() - 2 * 864e5).all();
     const tries = Number(((await env.DB.prepare("SELECT v FROM kv WHERE k = 'rzone_tries'").first()) || {}).v || 0) + 1;
     await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('rzone_tries', ?)").bind(String(tries)).run();
     if (!results.length || tries >= 30) await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('rzone_v2', '1')").run();
@@ -3572,6 +3597,7 @@ async function fuelStations(env, prov) {
     });
   } catch (e) { res = null; }
   if (!res || !res.ok) {
+    try { await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('fuel_api_err', ?)").bind(JSON.stringify({ prov, at: Date.now(), status: res ? res.status : 'sin respuesta' })).run(); } catch (e) {}
     if (row) return JSON.parse(row.v);
     throw httpError('El servicio de precios del Ministerio no responde ahora mismo', 502);
   }
