@@ -883,6 +883,7 @@ function viewOuting(o) {
     : (o.list || []).map(row).join('');
   return `<div class="pn" style="overflow:hidden;position:relative"><div id="outMapHost" class="map"></div></div>
   <div class="g3">${kv('Km', nf(o.km))}${kv('Al volante', clock(o.drive_s))}${kv('Gasolina', nf(o.cost_eur, 2), '€')}</div>
+  ${o.missing_km ? `<p class="muted" style="padding:0 4px;margin:0">El cuentakilómetros marca ${nf(o.missing_km)} km más que no salen en ningún trayecto: el coche no mandó datos mientras se movía (pasa a veces tras muchas horas parado). No están en los totales.</p>` : ''}
   <div class="pn" style="padding:4px 16px">
     <div class="row" style="padding:10px 0"><span class="k">Consumo</span><span class="m" style="font-size:18px;font-weight:700">${o.l100 != null ? nf(o.l100, 1) + ' l/100 · ' + nf(o.fuel_l, 1) + ' L' : '—'}</span></div>
     <div class="row" style="padding:10px 0;border-top:1px solid #1b1e22"><span class="k">Lo más lejos</span><span class="m" style="font-size:15px;font-weight:600;text-align:right">${o.place ? esc(o.place) + ' · ' : ''}${nf(o.far_km)} km de casa</span></div>
