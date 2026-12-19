@@ -1182,6 +1182,7 @@ function viewDatos() {
   ${favCard}
   <div class="pn" style="padding:4px 16px">
     <div class="row" style="padding:12px 0"><span class="k">Gasolina ${cfg.fuel} cerca del coche</span>${fuel && fuel.date ? `<span style="font-size:11px;color:#7d858f">Ministerio · ${esc(String(fuel.date).slice(0, 16))}</span>` : ''}</div>
+    ${fuel && fuel.stale ? `<p style="margin:0 0 8px;font-size:12px;color:${C.wa}">⚠️ El Ministerio no publica precios nuevos desde el ${esc(String(fuel.date || '').slice(0, 10))} (su servicio está caído). Estos precios pueden no ser los de hoy; se actualizan solos cuando vuelva.</p>` : ''}
     ${stations || `<p class="muted" style="padding:0 0 12px">${esc(fuelErr || 'Cargando precios…')}</p>`}
   </div>
   ${expensesCard()}`;

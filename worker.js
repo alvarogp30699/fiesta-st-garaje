@@ -13,7 +13,13 @@ const UNLOCKED_GRACE_S = 480;    // margen antes de avisar de coche abierto (da 
 const PARK_CHECKS_S = [180, 360, 900, 1800]; // tras apagar, se le pide el estado al coche a los 3, 6, 15 y 30 min para ver si lo has cerrado
 // (algunos modelos, como el Focus, no mandan el cierre hasta que se les despierta otra vez)
 const TYRE_MIN = 2.2, BATT_MIN = 12.2, FUEL_MIN = 12, OIL_WARM = 80;
-const FUEL_API = 'https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/PreciosCarburantes/EstacionesTerrestres/FiltroProvincia/';
+// El Ministerio está cambiando de servidor (diciembre 2026): se prueba primero el nuevo y, si no, el de siempre
+const FUEL_APIS = [
+  'https://energia.serviciosmin.gob.es/ServiciosRestCarburantes/PreciosCarburantes/EstacionesTerrestres/FiltroProvincia/',
+  'https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/PreciosCarburantes/EstacionesTerrestres/FiltroProvincia/'
+];
+// "dd/mm/aaaa hh:mm:ss" del Ministerio → ms
+function minDate(s) { const m = String(s || '').match(/(\d{2})\/(\d{2})\/(\d{4})\s+(\d{2}):(\d{2})/); return m ? Date.UTC(+m[3], +m[2] - 1, +m[1], +m[4] - 1, +m[5]) : null; }
 const FUEL_FIELDS = { '95': 'Precio Gasolina 95 E5', '98': 'Precio Gasolina 98 E5' };
 const PUSH_SUBJECT = 'https://alvarogp30699.github.io/fiesta-st-garaje/';
 // Circuitos conocidos: centro del recinto y radio en km (o rectángulo "box" para la Nordschleife).
@@ -3578,7 +3584,7 @@ async function fuelStationsNear(env, lat, lon) {
   const ok = res.filter(r => r.status === 'fulfilled').map(r => r.value);
   if (!ok.length) throw res[0].reason;
   const seen = new Set();
-  return { date: ok[0].date, list: ok.flatMap(r => r.list).filter(s => !seen.has(s.id) && seen.add(s.id)) };
+  return { date: ok[0].date, stale: ok.some(r => r.stale), list: ok.flatMap(r => r.list).filter(s => !seen.has(s.id) && seen.add(s.id)) };
 }
 
 async function fuelStations(env, prov) {
@@ -3589,19 +3595,24 @@ async function fuelStations(env, prov) {
     const c = JSON.parse(row.v);
     if (Date.now() - c.at < 3600e3) return c;
   }
-  let res;
-  try {
-    res = await fetch(FUEL_API + prov, {
-      headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0 (FiestaSTGaraje)' },
-      cf: { cacheTtl: 1800 }
-    });
-  } catch (e) { res = null; }
-  if (!res || !res.ok) {
-    try { await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('fuel_api_err', ?)").bind(JSON.stringify({ prov, at: Date.now(), status: res ? res.status : 'sin respuesta' })).run(); } catch (e) {}
-    if (row) return JSON.parse(row.v);
+  // Sin caché de Cloudflare: si el Ministerio falla, la caché seguía dando por buena una respuesta vieja durante días
+  let j = null; const tried = [];
+  for (const base of FUEL_APIS) {
+    try {
+      const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 12000);
+      const res = await fetch(base + prov, { headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0 (FiestaSTGaraje)' }, cf: { cacheTtl: 0, cacheEverything: false }, signal: ctl.signal });
+      clearTimeout(to);
+      tried.push(new URL(base).host + ' ' + res.status);
+      if (!res.ok) continue;
+      const x = await res.json();
+      if (x && Array.isArray(x.ListaEESSPrecio) && x.ListaEESSPrecio.length) { j = x; break; }
+    } catch (e) { tried.push(new URL(base).host + ' ' + (e.name === 'AbortError' ? 'sin respuesta' : 'error')); }
+  }
+  try { await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('fuel_api_last', ?)").bind(JSON.stringify({ prov, at: Date.now(), ok: !!j, tried, fecha: j ? j.Fecha : null })).run(); } catch (e) {}
+  if (!j) {
+    if (row) { const c = JSON.parse(row.v); c.stale = true; return c; }
     throw httpError('El servicio de precios del Ministerio no responde ahora mismo', 502);
   }
-  const j = await res.json();
   const n = v => { const x = parseFloat(String(v || '').replace(',', '.')); return isNaN(x) ? null : x; };
   const list = (j.ListaEESSPrecio || []).map(s => ({
     id: s.IDEESS,
@@ -3614,6 +3625,8 @@ async function fuelStations(env, prov) {
   })).filter(s => s.lat && s.lon && (s.p95 || s.p98));
   if (!list.length) throw httpError('El Ministerio no ha devuelto gasolineras', 502);
   const c = { at: Date.now(), date: j.Fecha || null, list };
+  const fd = minDate(j.Fecha);
+  if (fd && Date.now() - fd > 36 * 3600e3) c.stale = true;   // el Ministerio contesta pero con precios de hace días
   await env.DB.prepare('INSERT OR REPLACE INTO kv VALUES (?, ?)').bind(ck, JSON.stringify(c)).run();
   return c;
 }
@@ -3634,7 +3647,7 @@ async function nearbyFuel(env, qs) {
     lat = loc.lat; lon = loc.lon;
   }
   const radius = Math.min(30, Math.max(1, parseFloat(qs.get('radius')) || 10));
-  const { date, list } = await fuelStationsNear(env, lat, lon);
+  const { date, list, stale } = await fuelStationsNear(env, lat, lon);
   const key = 'p' + type;
   const near = list.map(s => ({ ...s, km: round(distKm(lat, lon, s.lat, s.lon), 1), price: s[key] }))
     .filter(s => s.price && s.km <= radius);
@@ -3642,7 +3655,7 @@ async function nearbyFuel(env, qs) {
   const nearest = near.slice().sort((a, b) => a.km - b.km)[0] || null;
   const avg = near.length ? round(near.reduce((s, x) => s + x.price, 0) / near.length, 3) : null;
   const fav = await favStation(env, type, lat, lon);
-  return { type, date, radius_km: radius, count: near.length, avg, nearest, stations: byPrice.slice(0, 12), fav };
+  return { type, date, stale: !!stale, radius_km: radius, count: near.length, avg, nearest, stations: byPrice.slice(0, 12), fav };
 }
 
 // Gasolinera habitual: se muestra siempre con su precio de hoy, estés donde estés
