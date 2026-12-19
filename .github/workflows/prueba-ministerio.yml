@@ -1,0 +1,12 @@
+name: Prueba Ministerio
+on: workflow_dispatch
+jobs:
+  probar:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Llamar a la API de carburantes
+        run: |
+          for p in 43 28 50; do
+            curl -s -o /tmp/p.json -w "prov $p -> HTTP %{http_code} en %{time_total}s, %{size_download} bytes\n" -H 'Accept: application/json' "https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/PreciosCarburantes/EstacionesTerrestres/FiltroProvincia/$p" || echo "prov $p fallo"
+            python3 -c "import json;d=json.load(open('/tmp/p.json'));print('Fecha', d.get('Fecha'), 'estaciones', len(d.get('ListaEESSPrecio',[])))" 2>/dev/null || head -c 300 /tmp/p.json
+          done
