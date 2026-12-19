@@ -2804,7 +2804,10 @@ async function outings(env, id) {
     // Si el coche se quedó aparcado lejos de casa y vuelve a salir desde allí, sigue siendo la misma escapada aunque pasen días
     const last = groups.length ? groups[groups.length - 1] : null, lt = last && last.trips[last.trips.length - 1];
     const lp = lt && lt.pts.length ? lt.pts[lt.pts.length - 1] : null;
-    if (lt && (!cur || t.start_ts - cur.end_ts > 30 * 3600e3) && i > 0 && results[i - 1].id === lt.id && lp && pts.length && away(lp[0], lp[1]) >= FAR_KM && distKm(lp[0], lp[1], pts[0][0], pts[0][1]) < 1) { cur = last; cur.end_ts = t.start_ts; }
+    if (lt && (!cur || t.start_ts - cur.end_ts > 30 * 3600e3) && i > 0 && results[i - 1].id === lt.id && lp && pts.length && away(lp[0], lp[1]) >= FAR_KM && away(pts[0][0], pts[0][1]) >= FAR_KM
+      && (distKm(lp[0], lp[1], pts[0][0], pts[0][1]) < 1
+        // o salió de otro sitio de la misma zona, y entre medias el cuentakilómetros no da para haber ido a casa y volver
+        || (lt.end_odo != null && t.start_odo != null && t.start_odo - lt.end_odo < 2 * away(lp[0], lp[1]) && distKm(lp[0], lp[1], pts[0][0], pts[0][1]) < Math.max(5, (t.start_odo - lt.end_odo) + 2)))) { cur = last; cur.end_ts = t.start_ts; }
     if (!cur || t.start_ts - cur.end_ts > 30 * 3600e3) {
       cur = { trips: [], far: 0 }; groups.push(cur);
       // trayectos cortos justo antes (sin haber vuelto a casa)
