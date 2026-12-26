@@ -139,7 +139,7 @@ let outings = null, outingDetail = null, lockMsg = '', notifP = null, LLC = null
 let live = null, hist = null, battery = null, refuels = null, trips = null, records = null, tripDetail = null, maint = null, fuel = null, fuelErr = null;
 let error = null, notice = null, timer = null, sheet = null, loaded = {}, animate = true;
 let trackPrepData = null, prepTab = 'antes';
-let carCfg = (() => { try { return JSON.parse(localStorage.getItem('fst_car') || 'null'); } catch (e) { return null; } })(), fordSt = null, backups = null, favHist = null, advice = null, monthSum = null, engine = null, lastTrip = null, viajesPeriod = 'semana', tripFilter = 'todos', tripsAll = false, expenses = null, commute = null, places = [], tyrePrefs = null, tyreSet = null, deadlines = null, trackdays = null, driveDismissed = false, driveForced = false, parking = null, guard = null, circuits = null, customCircuits = [], placeSug = null, homeTr = null, fuelModel = null, yearSum = null;
+let carCfg = (() => { try { return JSON.parse(localStorage.getItem('fst_car') || 'null'); } catch (e) { return null; } })(), fordSt = null, backups = null, favHist = null, advice = null, monthSum = null, engine = null, lastTrip = null, viajesPeriod = 'semana', tripFilter = 'todos', tripsAll = false, expenses = null, commute = null, places = [], tyrePrefs = null, tyreSet = null, deadlines = null, trackdays = null, driveDismissed = false, driveForced = false, parking = null, guard = null, circuits = null, customCircuits = [], placeSug = null, homeTr = null, fuelModel = null, yearSum = null, selfChk = null;
 
 // ---------- Vibración (Android: vibrate; iPhone: truco del interruptor nativo) ----------
 const hapEl = (() => {
@@ -239,6 +239,7 @@ async function loadFor(t, force) {
   if (t === 'estado') add('lasttrip', 120e3, async () => { const r = await api('/api/trips?limit=1'); lastTrip = r.trips && r.trips[0] || null; });
   if (t === 'estado' || t === 'datos') add('advice', 900e3, async () => { advice = await api('/api/fuel/advice'); });
   if (t === 'viajes') add('month', 600e3, async () => { monthSum = await api('/api/month'); });
+  if (t === 'ajustes') add('selfcheck', 300e3, async () => { selfChk = await api('/api/selfcheck').catch(() => null); });
   if (t === 'ajustes') add('placesug', 120e3, async () => { const [a, b] = await Promise.all([api('/api/places'), api('/api/places/suggest')]); places = a.places || []; placeSug = b.suggestions || []; });
   if (t === 'estado') add('hometrip', 300e3, async () => { homeTr = await api('/api/home-trip').catch(() => null); });
   if (t === 'datos') add('fuelmodel', 3600e3, async () => { fuelModel = await api('/api/fuel-model').catch(() => null); });
@@ -482,6 +483,22 @@ function fuelModelCard(f) {
     : f.applied ? `<span style="font-size:14px">Aprendido de ${f.windows} depósitos: arrancar en frío cuenta como <b>${nf(m.cold, 1)} km</b> más, en ciudad lenta gastas <b>×${nf(m.slow, 2)}</b>, entre 25 y 45 km/h <b>×${nf(m.mid, 2)}</b> y por encima de 110 <b>×${nf(m.fast, 2)}</b>.</span>
       <span style="font-size:12px;color:#7d858f">Con esto tus depósitos cuadran mejor entre sí (diferencia ${nf(f.cv_before, 1)} % → ${nf(f.cv_after, 1)} %).</span>`
     : `<p class="muted" style="margin:0">Revisado con ${f.windows} depósitos: los valores de serie ya cuadran bien (diferencia ${nf(f.cv_before, 1)} %), así que se quedan.</p>`}
+  </div>`;
+}
+// Revisión automática: lo que la app ha corregido sola y lo que necesita que mires
+function selfCheckCard(sc) {
+  const runs = sc && sc.runs || [];
+  const r0 = runs[0];
+  const fixed30 = runs.filter(r => Date.now() - r.ts < 30 * 864e5).flatMap(r => r.fixed.map(x => ({ ...x, ts: r.ts })));
+  const when = r0 ? new Date(r0.ts).toLocaleString('es-ES', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : null;
+  return `<div class="pn pad col" style="gap:10px">
+    <div class="row"><span class="k">🤖 Revisión automática</span><span style="font-size:12px;color:#7d858f">${when ? 'última: ' + esc(when) : 'aún no ha pasado'}</span></div>
+    <p class="muted" style="margin:0;font-size:13px">Cada noche a las 4 la app repasa sus datos: rehace mapas que no cuadran, quita posiciones malas, revisa consumos imposibles, apunta los km que el coche no mandó y vuelve a aprender tu consumo y tus lugares.</p>
+    ${r0 && r0.ai ? `<span style="font-size:14px">${esc(r0.ai)}</span>` : ''}
+    ${r0 && r0.needs.length ? `<span class="k" style="color:${C.wa}">Necesita que lo mires</span>${r0.needs.map(x => `<span style="font-size:13px">• ${esc(x.msg)}</span>`).join('')}` : ''}
+    ${fixed30.length ? `<details><summary style="font-size:13px;color:#c9ced4;cursor:pointer">Corregido sola en 30 días (${fixed30.length})</summary><div class="col" style="gap:4px;margin-top:6px">${fixed30.slice(0, 40).map(x => `<span style="font-size:12px;color:#c9ced4">${esc(new Date(x.ts).toLocaleDateString('es-ES', { day: 'numeric', month: 'short' }))} · ${esc(x.msg)}</span>`).join('')}</div></details>` : ''}
+    ${r0 && r0.learned && r0.learned.length ? `<span style="font-size:12px;color:#7d858f">Reaprendido: ${esc(r0.learned.join(', '))}</span>` : ''}
+    <button type="button" class="btn sec" id="scRun">Revisar ahora</button>
   </div>`;
 }
 // Tu año con el coche
@@ -1515,6 +1532,7 @@ function viewAjustes() {
     3. Añade <b>Leer texto</b> debajo.<br>
     4. Ponle de nombre <b>Cómo está el coche</b>. Di "Oye Siri, cómo está el coche".</p></details>
   </div>
+  ${selfCheckCard(selfChk)}
   <div class="pn pad col" style="gap:10px">
     <span class="k">Tus lugares</span>
     ${places.length ? places.map(p => `<div class="row" style="padding:6px 0;border-top:1px solid #1b1e22"><span class="col" style="gap:2px"><span style="font-size:15px;font-weight:600">${esc(p.name)}</span><span style="font-size:12px;color:#7d858f">radio ${nf(Math.round(Math.max(p.r || 0.4, p.rl || 0) * 1000))} m${p.rl ? ' · aprendido de dónde aparcas' : ''}</span></span><button type="button" class="tag" data-pdel="${esc(p.name)}" style="min-height:34px;padding:0 12px;background:none;color:${C.bad}">Quitar</button></div>`).join('') : '<p class="muted" style="margin:0">Aún no tienes lugares. Guárdalos desde Estado → Aparcado.</p>'}
@@ -2273,6 +2291,11 @@ function bindSheet() {
     try { places = (await api('/api/places', { method: 'POST', body: JSON.stringify({ delete: b.dataset.pdel }) })).places; loaded.trips = 0; loaded.placesug = 0; flash('Lugar quitado'); render(); }
     catch (e) { error = e.message; render(); }
   });
+  const scb = $('#scRun'); if (scb) scb.onclick = async () => {
+    scb.disabled = true; scb.textContent = 'Revisando…';
+    try { selfChk = await api('/api/selfcheck', { method: 'POST' }); loaded.trips = 0; flash(selfChk.runs[0].ai || 'Revisado'); } catch (e) { error = e.message; }
+    render();
+  };
   const xd = $('#xDelete'); if (xd) xd.onclick = async () => {
     try { expenses = await api('/api/expenses', { method: 'POST', body: JSON.stringify({ delete: sheet.item.id }) }); sheet = null; flash('Gasto borrado'); }
     catch (e) { error = e.message; sheet = null; render(); }

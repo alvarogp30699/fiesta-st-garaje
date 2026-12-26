@@ -132,6 +132,8 @@ const APP = {
       if (m === 'POST' && p === '/api/car-config') return json(await setCarConfig(env, await req.json()));
       if (m === 'GET' && p === '/api/month') return json(await monthSummary(env, url.searchParams.get('m')));
       if (m === 'GET' && p === '/api/year') return json(await yearSummary(env, url.searchParams.get('y')));
+      if (m === 'GET' && p === '/api/selfcheck') return json((await kvJson(env, 'selfcheck')) || { runs: [] });
+      if (m === 'POST' && p === '/api/selfcheck') return json(await selfCheck(env, true));
       if (m === 'GET' && p === '/api/backups') return json(await listBackups(env));
       if (m === 'GET' && p.startsWith('/api/backups/')) return json(await getBackup(env, decodeURIComponent(p.slice(13))));
       if (m === 'GET' && p === '/api/expenses') return json(await listExpenses(env, url.searchParams.get('year')));
@@ -234,6 +236,7 @@ const APP = {
     try { await weeklyPush(env, event.scheduledTime); } catch (e) { console.error('semanal', e); }
     try { await outingPush(env); } catch (e) { console.error('escapada', e); }
     try { await homeTripPush(env); } catch (e) { console.error('vuelta a casa', e); }
+    try { await selfCheckNightly(env, event.scheduledTime); } catch (e) { console.error('revisión automática', e); }
     try { if (!(await env.DB.prepare("SELECT 1 FROM kv WHERE k = 'radii_v1'").first())) { await learnPlaceRadii(env); await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('radii_v1', '1')").run(); } } catch (e) { console.error('radios', e); }
     try { await flushQuietQueue(env); } catch (e) { console.error('cola avisos', e); }
     try { // color del coche: se pregunta a Ford si aún no se sabe (como mucho cada 6 h)
@@ -1847,6 +1850,7 @@ async function carContext(env) {
   });
   await safe('Precio de la gasolina en tu gasolinera favorita', async () => { const x = await refuelAdvice(env); const { days, ...rest } = x; return JSON.stringify(rest); });
   await safe('Escapadas', async () => (await outings(env)).outings.map(o => `${dEs(o.start_ts).slice(0, 10)} ${o.town || o.place}: ${o.km} km, ${round(o.drive_s / 3600, 1)} h, ${o.cost_eur} €, ${o.l100} l/100, altura máx ${o.max_alt ?? '?'} m`).join('\n'));
+  await safe('Revisión automática', async () => { const sc = await kvJson(env, 'selfcheck'); const r0 = sc && sc.runs && sc.runs[0]; return r0 ? [...r0.fixed.map(x => 'corregido: ' + x.msg), ...r0.needs.map(x => 'pendiente: ' + x.msg)].join('\n') || 'todo en orden' : 'sin datos'; });
   await safe('Taller', async () => (await listMaint(env)).items.map(i => `${i.name}: ${i.status || 'sin configurar'}${i.last_date ? ', último ' + i.last_date + (i.last_km ? ' a ' + i.last_km + ' km' : '') : ''}${i.eta ? ', toca ~' + i.eta : ''}${i.oil_km_left != null ? ', faltan ~' + i.oil_km_left + ' km' : ''}`).join('\n'));
   await safe('Neumáticos', async () => { const t = await getTyreSet(env); return t && t.model ? `${t.model} ${t.size || ''}, montados ${t.mounted_date || '?'} a ${t.mounted_km ?? '?'} km, ${t.km ?? '?'} km hechos (${t.track_km} km en ${t.track_days} días de circuito), rotar en ${t.rotate_in_km ?? '?'} km, quedan ~${t.left_km ?? '?'} km${t.eta ? ' (hacia ' + t.eta + ')' : ''}${t.tread_now ? ', dibujo estimado ahora ' + JSON.stringify(t.tread_now) + ' mm' : ''}${t.cold ? ', últimas presiones en frío ' + JSON.stringify(t.cold) : ''}, presiones de diario ${JSON.stringify(await getTyrePrefs(env))}` : null; });
   await safe('Gastos del año', async () => { const e = await listExpenses(env, new Date().getFullYear()); return `Total ${e.total} € (${JSON.stringify(e.by_cat)}), ${e.km} km, ${e.eur_km ?? '?'} €/km` ; });
@@ -3039,6 +3043,105 @@ function segMaxSpeed(pts) {
 async function fixMaxSpeed(env, t) {
   const m = segMaxSpeed(JSON.parse(t.points || '[]'));
   if (m > (t.max_speed || 0) && m < 260) await env.DB.prepare('UPDATE trips SET max_speed = ? WHERE id = ?').bind(m, t.id).run();
+}
+
+// ---------- Revisión automática ----------
+// Cada noche (y con el botón de Ajustes) la app repasa sus propios datos como se haría a mano: corrige sola lo que
+// sabe corregir, vuelve a aprender lo que depende de tus datos y deja apuntado lo que necesita que lo mires tú.
+// La IA resume la noche en una frase. Nada se borra: solo se recalcula.
+async function selfCheckNightly(env, when) {
+  const local = new Date(when + tzOff(when));
+  if (!(await env.DB.prepare("SELECT 1 FROM kv WHERE k = 'selfcheck'").first())) { await selfCheck(env, false); return; }   // la primera, en cuanto se publica
+  if (local.getUTCHours() !== 4) return;
+  const day = local.toISOString().slice(0, 10);
+  const done = await env.DB.prepare("SELECT v FROM kv WHERE k = 'selfcheck_day'").first();
+  if (done && done.v === day) return;
+  await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('selfcheck_day', ?)").bind(day).run();
+  await selfCheck(env, false);
+}
+async function selfCheck(env, manual) {
+  const fixed = [], needs = [], learned = [];
+  const D = 864e5, now = Date.now();
+  const once = async key => { const k = 'sc_' + key; if (await env.DB.prepare('SELECT 1 FROM kv WHERE k = ?').bind(k).first()) return false; await env.DB.prepare('INSERT OR REPLACE INTO kv VALUES (?, ?)').bind(k, String(now)).run(); return true; };
+  const { results: nums } = await env.DB.prepare('SELECT id, ROW_NUMBER() OVER (ORDER BY start_ts) n FROM trips').all();
+  const num = Object.fromEntries(nums.map(x => [x.id, x.n]));
+  const { results: tr } = await env.DB.prepare('SELECT id, start_ts, end_ts, km, fuel_used_l, max_speed, track, ghost, points, path, start_odo, end_odo FROM trips WHERE start_ts > ? ORDER BY start_ts').bind(now - 120 * D).all();
+  let resmooth = false;
+  for (let i = 0; i < tr.length; i++) {
+    const t = tr[i];
+    if (t.track || t.ghost) continue;
+    // 1. Mapa que no cuadra con el cuentakilómetros → se rehace (una vez por viaje)
+    let pk = null; try { pk = t.path ? JSON.parse(t.path).km : null; } catch (e) {}
+    if (pk != null && t.km >= 5 && (pk > t.km * 1.15 + 1.5 || pk < t.km * 0.8 - 1) && await once('path_' + t.id)) {
+      await env.DB.prepare('UPDATE trips SET path = NULL WHERE id = ?').bind(t.id).run();
+      await env.DB.prepare('DELETE FROM kv WHERE k = ?').bind('nopath_' + t.id).run();
+      fixed.push({ kind: 'mapa', trip: t.id, msg: `Ruta del viaje #${num[t.id]} rehecha: el mapa daba ${fmt(pk, 1)} km y el coche ${fmt(t.km)}` });
+    }
+    // 2. Posición vieja al arrancar
+    let pts = null; try { pts = JSON.parse(t.points || '[]'); } catch (e) {}
+    if (pts && pts.length > 2) {
+      const ok = dropStaleStart(pts.slice());
+      if (ok.length < pts.length) {
+        await env.DB.prepare('UPDATE trips SET points = ?, start_lat = ?, start_lon = ?, path = NULL, elev = NULL WHERE id = ?').bind(JSON.stringify(ok), ok[0][0], ok[0][1], t.id).run();
+        fixed.push({ kind: 'gps', trip: t.id, msg: `Viaje #${num[t.id]}: quitada una posición vieja del arranque` });
+      }
+    }
+    // 3. Velocidad punta imposible
+    if (t.max_speed > 220) {
+      const m = pts ? segMaxSpeed(pts) : 0;
+      await env.DB.prepare('UPDATE trips SET max_speed = ? WHERE id = ?').bind(m > 0 && m < 220 ? m : null, t.id).run();
+      fixed.push({ kind: 'velocidad', trip: t.id, msg: `Viaje #${num[t.id]}: punta de ${t.max_speed} km/h descartada` });
+    }
+    // 4. Consumo imposible → se vuelve a repartir la gasolina
+    const l100 = t.km >= 5 && t.fuel_used_l > 0 ? t.fuel_used_l / t.km * 100 : null;
+    if (l100 != null && (l100 < 3.5 || l100 > 22) && await once('fuel_' + t.id)) {
+      resmooth = true;
+      fixed.push({ kind: 'consumo', trip: t.id, msg: `Viaje #${num[t.id]}: ${fmt(l100, 1)} l/100 no es creíble, se vuelve a repartir la gasolina` });
+    }
+    // 5. Viajes que se pisan en el tiempo (no se toca: se avisa)
+    const nx = tr[i + 1];
+    if (nx && !nx.ghost && nx.start_ts < t.end_ts - 60e3 && await once('overlap_' + t.id)) needs.push({ kind: 'solape', trip: t.id, msg: `Los viajes #${num[t.id]} y #${num[nx.id]} se solapan en el tiempo` });
+  }
+  // 6. Km que el coche no mandó
+  try { const g = await ghostFill(env); if (g) fixed.push({ kind: 'sin datos', msg: `${g} trayecto${g > 1 ? 's' : ''} sin datos apuntado${g > 1 ? 's' : ''} para que cuadren los km` }); } catch (e) {}
+  // 7. Rutas que fallaron hace tiempo: se reintentan
+  const { results: np } = await env.DB.prepare("SELECT k FROM kv WHERE k LIKE 'nopath_%'").all();
+  if (np.length) needs.push({ kind: 'mapa', msg: `${np.length} viaje${np.length > 1 ? 's' : ''} sin ruta en el mapa (se reintenta solo)` });
+  // 8. Repostajes sin precio
+  const { results: rf } = await env.DB.prepare('SELECT ts, station FROM refuels WHERE (price_total IS NULL OR price_total = 0) AND ts < ? AND ts > ?').bind(now - D, now - 60 * D).all();
+  for (const x of rf) needs.push({ kind: 'repostaje', msg: `Falta el precio del repostaje del ${new Date(x.ts + tzOff(x.ts)).toISOString().slice(0, 10).split('-').reverse().join('/')}${x.station ? ' en ' + x.station : ''}` });
+  // 9. Precios del Ministerio viejos
+  try { const c = await kvJson(env, 'fuel_cache_43'); const fd = c && minDate(c.date); if (fd && now - fd > 2 * D) needs.push({ kind: 'precios', msg: `Los precios de gasolineras son del ${String(c.date).slice(0, 10)}: el Ministerio no responde` }); } catch (e) {}
+  // 10. Reaprender: consumo (si hay viajes nuevos o algo raro), radios de lugares y relaciones de marchas
+  const lastLearn = await kvJson(env, 'fuel_model');
+  if (resmooth || !lastLearn || now - lastLearn.at > 7 * D) {
+    await env.DB.prepare("DELETE FROM kv WHERE k IN ('fm_n', 'smooth_last')").run();   // el próximo minuto lo recalcula todo
+    learned.push('consumo de tus depósitos');
+  }
+  try { await learnPlaceRadii(env); learned.push('radio de tus lugares'); } catch (e) {}
+  // Resumen con IA (si falla, uno sencillo)
+  let ai = null;
+  if (fixed.length || needs.length) {
+    ai = await aiText(env, [
+      { role: 'system', content: 'Eres la app del coche de Álvaro. Resume en una o dos frases cortas, en español, lo que has revisado y corregido esta noche. Sin saludos ni emojis. No inventes nada que no esté en la lista.' },
+      { role: 'user', content: 'Corregido:\n' + (fixed.map(x => '- ' + x.msg).join('\n') || '- nada') + '\nPendiente de Álvaro:\n' + (needs.map(x => '- ' + x.msg).join('\n') || '- nada') }
+    ], 160).catch(() => null);
+  }
+  const run = { ts: now, manual: !!manual, fixed, needs, learned, ai: ai || (fixed.length || needs.length ? `${fixed.length} corrección${fixed.length === 1 ? '' : 'es'} automática${fixed.length === 1 ? '' : 's'}${needs.length ? ` y ${needs.length} cosa${needs.length > 1 ? 's' : ''} para que mires` : ''}.` : 'Todo en orden.') };
+  const prev = (await kvJson(env, 'selfcheck')) || { runs: [] };
+  const out = { runs: [run, ...prev.runs].slice(0, 30) };
+  await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('selfcheck', ?)").bind(JSON.stringify(out)).run();
+  // Aviso solo si hay algo que necesite al usuario y no se había avisado ya
+  const newNeeds = needs.filter(x => x.kind !== 'mapa');
+  if (!manual && newNeeds.length) {
+    const key = newNeeds.map(x => x.msg).join('|');
+    const pv = await env.DB.prepare("SELECT v FROM kv WHERE k = 'selfcheck_needs'").first();
+    if (!pv || pv.v !== key) {
+      await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('selfcheck_needs', ?)").bind(key).run();
+      await sendPushAll(env, { title: '🔧 La app necesita que mires algo', body: newNeeds.map(x => x.msg).join(' · '), url: '#ajustes', tag: 'selfcheck' });
+    }
+  }
+  return out;
 }
 
 async function pathBackfill(env) {
