@@ -139,7 +139,7 @@ let outings = null, outingDetail = null, lockMsg = '', notifP = null, LLC = null
 let live = null, hist = null, battery = null, refuels = null, trips = null, records = null, tripDetail = null, maint = null, fuel = null, fuelErr = null;
 let error = null, notice = null, timer = null, sheet = null, loaded = {}, animate = true;
 let trackPrepData = null, prepTab = 'antes';
-let carCfg = (() => { try { return JSON.parse(localStorage.getItem('fst_car') || 'null'); } catch (e) { return null; } })(), fordSt = null, backups = null, favHist = null, advice = null, monthSum = null, engine = null, lastTrip = null, viajesPeriod = 'semana', tripFilter = 'todos', tripsAll = false, expenses = null, commute = null, places = [], tyrePrefs = null, tyreSet = null, deadlines = null, trackdays = null, driveDismissed = false, driveForced = false, parking = null, guard = null, circuits = null, customCircuits = [], placeSug = null, homeTr = null, fuelModel = null, yearSum = null, selfChk = null;
+let carCfg = (() => { try { return JSON.parse(localStorage.getItem('fst_car') || 'null'); } catch (e) { return null; } })(), fordSt = null, backups = null, favHist = null, advice = null, monthSum = null, engine = null, lastTrip = null, viajesPeriod = 'semana', tripFilter = 'todos', tripsAll = false, expenses = null, commute = null, places = [], tyrePrefs = null, tyreSet = null, deadlines = null, trackdays = null, driveDismissed = false, driveForced = false, parking = null, guard = null, circuits = null, customCircuits = [], placeSug = null, homeTr = null, fuelModel = null, yearSum = null, selfChk = null, coachT = null, driveP = null, fcast = null;
 
 // ---------- Vibración (Android: vibrate; iPhone: truco del interruptor nativo) ----------
 const hapEl = (() => {
@@ -239,6 +239,9 @@ async function loadFor(t, force) {
   if (t === 'estado') add('lasttrip', 120e3, async () => { const r = await api('/api/trips?limit=1'); lastTrip = r.trips && r.trips[0] || null; });
   if (t === 'estado' || t === 'datos') add('advice', 900e3, async () => { advice = await api('/api/fuel/advice'); });
   if (t === 'viajes') add('month', 600e3, async () => { monthSum = await api('/api/month'); });
+  if (t === 'viajes') add('coach', 1800e3, async () => { coachT = await api('/api/coach').catch(() => null); });
+  if (t === 'estado' && live && live.ignition && live.ignition !== 'off') add('drivenow', 60e3, async () => { driveP = await api('/api/drive-now').catch(() => null); });
+  if (t === 'datos') add('forecast', 3600e3, async () => { fcast = await api('/api/forecast').catch(() => null); });
   if (t === 'ajustes') add('selfcheck', 300e3, async () => { selfChk = await api('/api/selfcheck').catch(() => null); });
   if (t === 'ajustes') add('placesug', 120e3, async () => { const [a, b] = await Promise.all([api('/api/places'), api('/api/places/suggest')]); places = a.places || []; placeSug = b.suggestions || []; });
   if (t === 'estado') add('hometrip', 300e3, async () => { homeTr = await api('/api/home-trip').catch(() => null); });
@@ -485,6 +488,55 @@ function fuelModelCard(f) {
     : `<p class="muted" style="margin:0">Revisado con ${f.windows} depósitos: los valores de serie ya cuadran bien (diferencia ${nf(f.cv_before, 1)} %), así que se quedan.</p>`}
   </div>`;
 }
+// Coach: nota del viaje y consejos
+function coachCard(t) {
+  const c = t.coach;
+  if (t.ghost || t.track) return '';
+  if (!c) return `<div class="pn pad"><span class="k">🧑‍🏫 Consejos del viaje</span><p class="muted" style="margin:6px 0 0">Analizando cómo has conducido…</p></div>`;
+  if (c.none) return `<div class="pn pad"><span class="k">🧑‍🏫 Consejos del viaje</span><p class="muted" style="margin:6px 0 0">${esc(c.none)}</p></div>`;
+  const col = c.score >= 80 ? C.ok : c.score >= 60 ? C.wa : C.bad;
+  const f = c.facts || {};
+  return `<div class="pn pad col" style="gap:10px">
+    <div class="row"><span class="k">🧑‍🏫 Consejos del viaje</span><span class="m" style="font-size:26px;font-weight:700;color:${col}">${nf(c.score)}<span style="font-size:12px;color:#7d858f">/100</span></span></div>
+    ${(c.tips || []).map(x => `<span style="font-size:14px;line-height:1.4">• ${esc(x)}</span>`).join('')}
+    ${f.usual_l100 && f.l100 ? `<span style="font-size:12px;color:#7d858f">Has gastado ${nf(f.l100, 1)} l/100; en viajes parecidos sueles gastar ${nf(f.usual_l100, 1)}.</span>` : ''}
+  </div>`;
+}
+function coachTrendCard(c) {
+  const d = c.prev != null ? c.score - c.prev : null;
+  const col = c.score >= 80 ? C.ok : c.score >= 60 ? C.wa : C.bad;
+  const w = c.weeks.slice(-8);
+  const bars = w.map((x, k) => `<div title="${x.score}" style="flex:1;height:${Math.max(4, x.score / 100 * 44)}px;border-radius:3px;background:${k === w.length - 1 ? col : '#2a2f36'}"></div>`).join('');
+  return `<div class="pn pad col" style="gap:10px">
+    <div class="row"><span class="k">🧑‍🏫 Tu conducción esta semana</span><span class="m" style="font-size:24px;font-weight:700;color:${col}">${nf(c.score)}<span style="font-size:12px;color:#7d858f">/100</span></span></div>
+    <div style="display:flex;gap:4px;align-items:flex-end;height:46px">${bars}</div>
+    <span style="font-size:13px;color:#c9ced4">${d == null ? 'Primera semana con nota.' : d > 2 ? `Vas mejorando: ${nf(d)} puntos más que la semana pasada.` : d < -2 ? `${nf(-d)} puntos menos que la semana pasada: abre un viaje para ver los consejos.` : 'Igual que la semana pasada.'} Nota según revoluciones, acelerones, frenadas, marchas y consumo frente a viajes parecidos.</span>
+  </div>`;
+}
+// En marcha: destino probable y llegada
+function driveCard(c, d) {
+  if (!c || c.ignition === 'off' || !d || !d.driving || !d.to) return '';
+  return `<div class="pn pad col" style="gap:6px;border-color:${C.ac}">
+    <span class="k" style="color:${C.ac}">🚗 En marcha</span>
+    <span style="font-size:16px;font-weight:600">Seguramente vas a ${esc(d.to)}</span>
+    <span style="font-size:14px">Llegada ~${hm(d.eta)} · a esta hora sueles tardar ${nf(d.usual_min)} min${d.late_min ? ` · <b style="color:${C.wa}">hoy vas ${nf(d.late_min)} min más lento</b>` : ''}</span>
+    <span style="font-size:11px;color:#7d858f">Según ${nf(d.n)} viajes que empezaron aquí a una hora parecida (${nf(d.prob)} % de las veces fuiste allí).</span>
+  </div>`;
+}
+// Previsión de gastos
+function forecastCard(f) {
+  if (!f || !f.km_per_day) return '';
+  const it = f.year.items.slice(0, 8).map(x => `<div class="row" style="padding:6px 0;border-top:1px solid #1b1e22"><span style="font-size:13px">${esc(x.name)} <span style="color:#7d858f">· ${esc(new Date(x.date).toLocaleDateString('es-ES', { month: 'short', year: 'numeric' }))}</span></span><span class="m" style="font-size:14px">${x.eur != null ? nf(x.eur, 0) + ' €' : '<span style="color:#7d858f">¿?</span>'}</span></div>`).join('');
+  return `<div class="pn pad col" style="gap:10px">
+    <span class="k">🔮 Previsión a tu ritmo</span>
+    <div class="g2" style="gap:8px">
+      <div class="col" style="gap:2px"><span class="k">Este mes</span><span class="m" style="font-size:20px;font-weight:700">${nf(f.month.eur_end)} €</span><span style="font-size:11px;color:#7d858f">llevas ${nf(f.month.eur_so_far)} € · ${nf(f.month.km_end)} km al acabar</span></div>
+      <div class="col" style="gap:2px"><span class="k">Próximos 12 meses</span><span class="m" style="font-size:20px;font-weight:700">${nf(f.year.total_eur)} €</span><span style="font-size:11px;color:#7d858f">${nf(f.year.km)} km · gasolina ${nf(f.year.fuel_eur)} €</span></div>
+    </div>
+    ${it ? `<div class="col"><span class="k" style="margin-bottom:2px">Lo que toca</span>${it}</div>` : ''}
+    <span style="font-size:11px;color:#7d858f">Con ${nf(f.km_per_day, 1)} km/día, ${nf(f.l100, 1)} l/100 y la gasolina a ${nf(f.price, 3)} €. Los importes de lo que toca son los de la última vez que lo pagaste${f.year.unpriced ? `; ${f.year.unpriced} sin precio aún (¿?)` : ''}.</span>
+  </div>`;
+}
 // Revisión automática: lo que la app ha corregido sola y lo que necesita que mires
 function selfCheckCard(sc) {
   const runs = sc && sc.runs || [];
@@ -554,7 +606,7 @@ function viewEstado(c) {
   ${stale ? `<div class="pn pad row" style="gap:10px"><div class="col" style="gap:2px;min-width:0"><span class="k">Último dato del coche</span><span style="font-size:14px">${hm(c.data_ts)} · ${ago(c.data_ts)}. ${c.conn && /DISCONN/i.test(c.conn.state) && c.ignition && c.ignition !== 'off' ? `Sin cobertura desde las ${hm(c.conn.ts)}.` : c.conn && /DISCONN/i.test(c.conn.state) ? `El coche está dormido (módem desconectado desde las ${hm(c.conn.ts)}, es normal aparcado).` : 'El coche está dormido.'}</span></div>
     <button class="btn" id="refreshCar" style="min-height:44px;padding:0 12px;flex:none">Actualizar</button></div>` : ''}
   ${c.track ? `<button class="pn pad row" data-go="motor" style="width:100%;text-align:left"><span class="k" style="color:${C.ac}">${c.track.circuit ? '🏁 ' + esc(c.track.circuit) : 'Modo circuito activo'}</span><span style="font-size:13px;color:#7d858f">${c.track.auto ? 'automático' : 'hasta las ' + hm(c.track.until)} · sin avisos de presión</span></button>` : ''}
-  ${(c.alerts || []).map(a => `<div class="alert">${esc(a)}${stale ? ` <span style="font-weight:500;opacity:.75">(dato de las ${hm(c.data_ts)})</span>` : ''}</div>`).join('')}
+  ${(c.alerts || []).map(a => `<button type="button" class="alert" data-explain="${esc(a)}" style="width:100%;text-align:left;font:inherit">${esc(a)}${stale ? ` <span style="font-weight:500;opacity:.75">(dato de las ${hm(c.data_ts)})</span>` : ''} <span style="font-weight:500;opacity:.75">· ¿qué hago?</span></button>`).join('')}
   <div class="pn" style="padding:16px 18px;display:flex;align-items:center;gap:16px">
     ${fuelArc(c.fuel_pct)}
     <div class="col" style="gap:6px">
@@ -858,6 +910,7 @@ function viewViajes() {
         <div class="col" style="gap:2px"><span class="k">Rpm máx.</span><span class="m" style="font-size:20px;font-weight:700">${nf(ci.top_rpm)}</span></div>
         <div class="col" style="gap:2px"><span class="k">En pista</span><span class="m" style="font-size:20px;font-weight:700">${nf(ci.km)} km</span></div>
       </div></div>`).join('');
+  if (coachT && coachT.score != null) html += coachTrendCard(coachT);
   if (commute && commute.length) html += `<div class="k" style="padding:6px 2px 0">Trayectos de siempre</div>` + commute.slice(0, 2).map(c => `<div class="pn pad col" style="gap:10px">
     <div class="row"><span class="k">${esc(c.route)}</span><span style="font-size:12px;color:#7d858f">${c.count} trayecto${c.count > 1 ? 's' : ''}</span></div>
     <div class="g3" style="gap:8px">
@@ -974,6 +1027,7 @@ function viewTrip(t) {
       ${t.max_speed == null || (t.path && t.path.sparse) ? `<span style="color:${C.ok}">● Salida</span><span style="color:#f4f5f6">● Llegada</span>${t.path ? `<span style="color:${C.ac}">┅ Ruta estimada</span>` : ''}` : `<span style="color:${C.ac}">● &lt;70</span><span style="color:${C.wa}">● 70–95</span><span style="color:${C.bad}">● &gt;95 km/h</span>`}</div></div>
   <div class="g2">${kv('Distancia', nf(t.km, 1), 'km')}${kv('Tiempo', clock(t.duration_s))}</div>
   ${t.same ? sameCard(t) : cmp}
+  ${coachCard(t)}
   <div class="pn" style="padding:4px 16px">
     ${trow('Velocidad media', nf(t.avg_speed), 'km/h')}${trow('Velocidad punta', t.max_speed_low ? '—' : nf(t.max_speed), 'km/h', true)}
     ${trow('Régimen máximo', nf(t.max_rpm), 'rpm')}${st && st.cruise_rpm ? trow('Rpm a 110–125 km/h', nf(st.cruise_rpm), 'rpm') : ''}
@@ -1265,7 +1319,7 @@ function expensesCard() {
   const e = expenses;
   if (!e) return '';
   const cats = Object.entries(e.by_cat).sort((a, b) => b[1] - a[1]);
-  const yc = yearCard(yearSum);
+  const yc = forecastCard(fcast) + yearCard(yearSum);
   const max = cats.length ? cats[0][1] : 1;
   return yc + `<div class="pn pad col" style="gap:12px">
     <div class="row"><span class="k">Gastos del coche · ${e.year}</span><span class="m" style="font-size:22px;font-weight:700;color:${C.ac}">${nf(e.total, 2)} €</span></div>
@@ -1304,6 +1358,7 @@ function viewTaller() {
     <span style="font-size:12px;color:#7d858f">El coche lo calcula según tu forma de conducir. Cuando llegue a 0 % toca cambiarlo.${maint.oil_km_per_pct ? ` Baja un 1 % cada ${nf(maint.oil_km_per_pct)} km.` : ' La fecha estimada sale cuando baje un par de puntos más.'}</span></div>` : ''}
   <div class="pn pad row"><div class="col" style="gap:4px"><span class="k">Odómetro</span><span class="m" style="font-size:26px;font-weight:700">${nf(maint.odometer)} km</span>${maint.km_per_day ? `<span style="font-size:12px;color:#7d858f">≈ ${nf(maint.km_per_day)} km al día</span>` : ''}</div>
     <span style="font-size:12px;color:#7d858f;max-width:170px;text-align:right">${unset.length ? 'Intervalos de ejemplo: ajústalos. ' : ''}Aviso a las 9:00 si faltan 1.000 km o 30 días.</span></div>
+  <label class="btn sec" for="invFile" style="width:100%">📄 Factura del taller (foto): apunta el gasto y lo hecho</label>
   ${wheelsCard()}
   ${tyreCard()}
   ${deadlineCard()}
@@ -1669,9 +1724,39 @@ function sheetHtml() {
         <div style="display:flex;flex-wrap:wrap;gap:6px">${sug.map(q => `<button type="button" data-askq="${esc(q)}" style="font-family:inherit;text-transform:none;letter-spacing:0;background:#1a1e23;color:var(--tx);border:1px solid #2a2f36;border-radius:12px;font-weight:500;font-size:14px;padding:8px 12px;text-align:left">${esc(q)}</button>`).join('')}</div>`}
         ${sheet.busy ? '<div style="align-self:flex-start;padding:10px 12px;border-radius:14px;background:#1a1e23;color:#7d858f">Pensando…</div>' : ''}
       </div>
-      <div style="display:flex;gap:8px"><input id="askQ" placeholder="Escribe tu pregunta…" style="flex:1" ${sheet.busy ? 'disabled' : ''}>
+      <div style="display:flex;gap:8px"><input id="askQ" placeholder="${sheet.listening ? 'Te escucho…' : 'Escribe o pulsa 🎤'}" style="flex:1" ${sheet.busy ? 'disabled' : ''}>
+        <button class="btn sec" type="button" id="askMic" style="min-width:auto;padding:0 14px;${sheet.listening ? 'border-color:' + C.bad + ';color:' + C.bad : ''}" ${sheet.busy ? 'disabled' : ''} aria-label="Hablar">${sheet.listening ? '⏹' : '🎤'}</button>
         <button class="btn" type="submit" style="min-width:auto;padding:0 16px" ${sheet.busy ? 'disabled' : ''}>Enviar</button></div>
+      <label style="display:flex;gap:8px;align-items:center;font-size:13px;color:#c9ced4"><input type="checkbox" id="askSpeak" ${speakOn ? 'checked' : ''} style="width:auto"> Leer las respuestas en voz alta</label>
       <button class="btn sec" type="button" data-close>Cerrar</button>
+    </form>`;
+  }
+  if (sheet.type === 'explain') {
+    const x = sheet.data, uc = x && { alta: C.bad, media: C.wa, baja: C.ok }[x.urgency];
+    return `<form class="sheet" id="sheetForm" style="max-height:85vh;overflow:auto">
+      <span class="k">Aviso del coche</span>
+      <span style="font-size:16px;font-weight:600">${esc(sheet.text)}</span>
+      ${!x ? '<p class="muted">Pensando qué significa…</p>' : x.error ? `<p class="muted">${esc(x.error)}</p>` : `
+        <span class="tag" style="align-self:flex-start;color:${uc};border-color:${uc}55">Urgencia ${esc(x.urgency)}</span>
+        ${x.what ? `<p style="margin:0;font-size:15px;line-height:1.45">${esc(x.what)}</p>` : ''}
+        ${x.todo.length ? `<span class="k">Qué hacer</span>${x.todo.map(t => `<span style="font-size:14px">• ${esc(t)}</span>`).join('')}` : ''}
+        <span style="font-size:11px;color:#7d858f">Explicación de la IA: orientativa. Si el coche se comporta raro, para y llama a asistencia.</span>`}
+      <button class="btn sec" type="button" data-close>Cerrar</button>
+    </form>`;
+  }
+  if (sheet.type === 'invoice') {
+    const v = sheet.read;
+    return `<form class="sheet" id="sheetForm" style="max-height:88vh;overflow:auto">
+      <span class="k">Factura del taller</span>
+      ${sheet.reading ? '<p class="muted">Leyendo la factura…</p>' : !v ? '' : v.error ? `<p class="muted">${esc(v.error)}</p>` : `
+        <label>Concepto<input id="ivDesc" value="${esc(v.desc || '')}"></label>
+        <div class="g2"><label>Importe (€)<input id="ivEur" inputmode="decimal" value="${v.total != null ? String(v.total).replace('.', ',') : ''}"></label><label>Fecha<input id="ivDate" type="date" value="${esc(v.date || '')}"></label></div>
+        <label>Km del coche<input id="ivKm" inputmode="numeric" value="${v.km || v.km_now || ''}"></label>
+        ${v.lines.length ? `<details><summary style="font-size:13px;color:#c9ced4">Líneas de la factura (${v.lines.length})</summary>${v.lines.map(l => `<div class="row" style="font-size:13px;padding:4px 0"><span>${esc(l.desc)}</span><span>${l.eur != null ? nf(l.eur, 2) + ' €' : ''}</span></div>`).join('')}</details>` : ''}
+        ${maint && maint.items.length ? `<span class="k">Marcar como hecho</span>${maint.items.map(i => `<label style="display:flex;gap:8px;align-items:center;font-size:14px"><input type="checkbox" name="ivDone" value="${i.id}" ${v.done.some(d => d.id === i.id) ? 'checked' : ''} style="width:auto"> ${esc(i.name)}</label>`).join('')}` : ''}
+        ${v.next_km || v.next_date ? `<span style="font-size:12px;color:${C.ac}">La factura dice que el próximo servicio es ${v.next_km ? 'a los ' + nf(v.next_km) + ' km' : ''}${v.next_km && v.next_date ? ' o ' : ''}${v.next_date ? 'el ' + new Date(v.next_date).toLocaleDateString('es-ES') : ''}.</span>` : ''}
+        <button class="btn" type="submit">Guardar gasto y mantenimientos</button>`}
+      <button class="btn sec" type="button" data-close>Cancelar</button>
     </form>`;
   }
   if (sheet.type === 'shareimg') {
@@ -1816,7 +1901,7 @@ function render() {
   if (offlineSince && !error) html += `<div class="alert" style="background:#1a1e23;color:#c9ced4;border-color:#2a2f36">📡 Sin conexión con el servidor · enseñando lo último que había (${dayLabel(offlineSince).toLowerCase()} ${hm(offlineSince)})</div>`;
   const wait = '<div class="pn pad"><p class="muted">Conectando con el coche…</p></div>';
   if (tab === 'ajustes') html += viewAjustes();
-  else if (tab === 'estado') html += live ? homeTripCard(homeTr) + viewEstado(live) : error ? '' : wait;
+  else if (tab === 'estado') html += live ? driveCard(live, driveP) + homeTripCard(homeTr) + viewEstado(live) : error ? '' : wait;
   else if (tab === 'motor') html += live ? viewMotor(live) : error ? '' : wait;
   else if (tab === 'viajes') html += viewViajes();
   else if (tab === 'datos') html += viewDatos() + fuelModelCard(fuelModel);
@@ -1871,6 +1956,8 @@ function afterRender() {
     try { tripDetail = await api('/api/trips/' + b.dataset.trip); error = null; } catch (e) { error = e.message; }
     if (tab !== 'viajes') { tab = 'viajes'; history.replaceState(null, '', '#viajes'); }
     animate = true; render(); $('#main').scrollTop = 0;
+    const td = tripDetail;
+    if (td && !td.ghost && !td.track) api('/api/trips/' + td.id + '/coach').then(c => { if (tripDetail === td) { td.coach = c; render(); } }).catch(() => {});
   });
   const back = $('#backTrips'); if (back) back.onclick = () => { if (tripDetail) tripDetail = null; else outingDetail = null; animate = true; render(); };
   document.querySelectorAll('[data-outing]').forEach(b => b.onclick = async () => {
@@ -2146,6 +2233,62 @@ const expFile = (() => {
   });
   return i;
 })();
+const invFile = (() => {
+  const i = document.createElement('input'); i.type = 'file'; i.accept = 'image/*'; i.id = 'invFile'; i.className = 'pumpIn';
+  document.body.appendChild(i);
+  i.addEventListener('change', async () => {
+    const f = i.files && i.files[0]; i.value = '';
+    if (!f) return;
+    sheet = { type: 'invoice', reading: true, read: null }; render();
+    try { const img = await shrinkImage(f, 1800); const r = await api('/api/maintenance/invoice', { method: 'POST', body: JSON.stringify({ image: img }) }); if (sheet && sheet.type === 'invoice') sheet.read = r; }
+    catch (e) { if (sheet && sheet.type === 'invoice') sheet.read = { error: e.message }; }
+    if (sheet && sheet.type === 'invoice') { sheet.reading = false; render(); }
+  });
+  return i;
+})();
+// Voz: primero el reconocimiento del propio móvil; si no hay, se graba y lo transcribe el servidor
+let speakOn = (() => { try { return !!localStorage.getItem('fst_speak'); } catch (e) { return false; } })();
+function speak(text) {
+  if (!speakOn || !window.speechSynthesis) return;
+  try {
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(String(text).replace(/\*\*/g, '').replace(/[•#]/g, ''));
+    u.lang = 'es-ES'; const v = speechSynthesis.getVoices().find(v => /^es(-|_)ES/i.test(v.lang)); if (v) u.voice = v;
+    speechSynthesis.speak(u);
+  } catch (e) {}
+}
+let recog = null, recorder = null;
+async function listen() {
+  if (!sheet || sheet.type !== 'ask') return;
+  if (sheet.listening) { try { recog && recog.stop(); } catch (e) {} try { recorder && recorder.state === 'recording' && recorder.stop(); } catch (e) {} return; }
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (SR) {
+    let got = false;
+    recog = new SR(); recog.lang = 'es-ES'; recog.interimResults = false; recog.maxAlternatives = 1;
+    recog.onresult = e => { got = true; const q = e.results[0][0].transcript; sheet.listening = false; render(); if (q) askSend(q); };
+    recog.onerror = ev => { sheet.listening = false; render(); if (!got && ev.error !== 'no-speech' && ev.error !== 'aborted') recordFallback(); };
+    recog.onend = () => { if (sheet && sheet.listening) { sheet.listening = false; render(); } };
+    sheet.listening = true; render(); try { recog.start(); } catch (e) { sheet.listening = false; render(); recordFallback(); }
+    return;
+  }
+  recordFallback();
+}
+async function recordFallback() {
+  if (!navigator.mediaDevices || !window.MediaRecorder) { flash('Este móvil no deja usar el micrófono aquí'); return; }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const chunks = []; recorder = new MediaRecorder(stream);
+    recorder.ondataavailable = e => e.data.size && chunks.push(e.data);
+    recorder.onstop = async () => {
+      stream.getTracks().forEach(t => t.stop()); sheet.listening = false; render();
+      const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/mp4' });
+      const b64 = await new Promise(ok => { const fr = new FileReader(); fr.onload = () => ok(fr.result); fr.readAsDataURL(blob); });
+      try { const r = await api('/api/transcribe', { method: 'POST', body: JSON.stringify({ audio: b64 }) }); if (r.text) askSend(r.text); } catch (e) { flash(e.message); }
+    };
+    sheet.listening = true; render(); recorder.start();
+    setTimeout(() => { if (recorder && recorder.state === 'recording') recorder.stop(); }, 8000);
+  } catch (e) { sheet.listening = false; render(); flash('No hay permiso para el micrófono'); }
+}
 async function pumpChosen(inp) {
   const f = inp.files && inp.files[0]; if (!f) return;
   const ts = pumpTs; inp.value = '';
@@ -2186,7 +2329,7 @@ async function askSend(q) {
   if (!q || !sheet || sheet.busy) return;
   const history = askMsgs.filter(m => !m.err).slice(-6);
   askMsgs.push({ role: 'user', text: q }); sheet.busy = true; saveAsk(); render();
-  try { const r = await api('/api/ask', { method: 'POST', body: JSON.stringify({ q, history }) }); askMsgs.push({ role: 'assistant', text: r.answer }); }
+  try { const r = await api('/api/ask', { method: 'POST', body: JSON.stringify({ q, history }) }); askMsgs.push({ role: 'assistant', text: r.answer }); speak(r.answer); }
   catch (e) { askMsgs.push({ role: 'assistant', text: e.message || 'No he podido responder', err: true }); }
   if (sheet && sheet.type === 'ask') { sheet.busy = false; saveAsk(); render(); const i = $('#askQ'); if (i && !matchMedia('(pointer:coarse)').matches) i.focus(); }
 }
@@ -2233,6 +2376,11 @@ function bindSheet() {
       } else if (sheet.type === 'deadline') {
         deadlines = (await api('/api/deadlines', { method: 'POST', body: JSON.stringify({ id: sheet.item && sheet.item.id, name: $('#dName').value, date: $('#dDate').value }) })).items;
         sheet = null; flash('Fecha guardada');
+      } else if (sheet.type === 'invoice') {
+        const eur = num($('#ivEur').value), ids = [...document.querySelectorAll('[name=ivDone]:checked')].map(x => Number(x.value));
+        if (eur) expenses = await api('/api/expenses', { method: 'POST', body: JSON.stringify({ cat: 'Taller', desc: $('#ivDesc').value || 'Taller', eur, date: $('#ivDate').value }) });
+        if (ids.length) maint = await api('/api/maintenance/done', { method: 'POST', body: JSON.stringify({ ids, km: $('#ivKm').value, date: $('#ivDate').value }) });
+        loaded.expenses = 0; loaded.forecast = 0; flash(`Guardado${ids.length ? ': ' + ids.length + ' mantenimiento' + (ids.length > 1 ? 's' : '') + ' al día' : ''}`);
       } else if (sheet.type === 'expense') {
         expenses = await api('/api/expenses', { method: 'POST', body: JSON.stringify({ id: sheet.item && sheet.item.id, cat: $('#xCat').value, desc: $('#xDesc').value, eur: $('#xEur').value, date: $('#xDate').value }) });
         sheet = null; flash('Gasto guardado');
@@ -2291,6 +2439,13 @@ function bindSheet() {
     try { places = (await api('/api/places', { method: 'POST', body: JSON.stringify({ delete: b.dataset.pdel }) })).places; loaded.trips = 0; loaded.placesug = 0; flash('Lugar quitado'); render(); }
     catch (e) { error = e.message; render(); }
   });
+  document.querySelectorAll('[data-explain]').forEach(b => b.onclick = async () => {
+    const text = b.dataset.explain; sheet = { type: 'explain', text, data: null }; render();
+    try { const x = await api('/api/explain', { method: 'POST', body: JSON.stringify({ text }) }); if (sheet && sheet.type === 'explain' && sheet.text === text) { sheet.data = x; render(); } }
+    catch (e) { if (sheet && sheet.type === 'explain') { sheet.data = { error: e.message }; render(); } }
+  });
+  const mic = $('#askMic'); if (mic) mic.onclick = () => listen();
+  const spk = $('#askSpeak'); if (spk) spk.onchange = () => { speakOn = spk.checked; try { localStorage.setItem('fst_speak', speakOn ? '1' : ''); } catch (e) {} if (!speakOn && window.speechSynthesis) speechSynthesis.cancel(); };
   const scb = $('#scRun'); if (scb) scb.onclick = async () => {
     scb.disabled = true; scb.textContent = 'Revisando…';
     try { selfChk = await api('/api/selfcheck', { method: 'POST' }); loaded.trips = 0; flash(selfChk.runs[0].ai || 'Revisado'); } catch (e) { error = e.message; }
