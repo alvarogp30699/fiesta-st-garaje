@@ -139,7 +139,7 @@ let outings = null, outingDetail = null, lockMsg = '', notifP = null, LLC = null
 let live = null, hist = null, battery = null, refuels = null, trips = null, records = null, tripDetail = null, maint = null, fuel = null, fuelErr = null;
 let error = null, notice = null, timer = null, sheet = null, loaded = {}, animate = true;
 let trackPrepData = null, prepTab = 'antes';
-let carCfg = (() => { try { return JSON.parse(localStorage.getItem('fst_car') || 'null'); } catch (e) { return null; } })(), fordSt = null, backups = null, favHist = null, advice = null, monthSum = null, engine = null, lastTrip = null, viajesPeriod = 'semana', tripFilter = 'todos', tripsAll = false, expenses = null, commute = null, places = [], tyrePrefs = null, tyreSet = null, deadlines = null, trackdays = null, driveDismissed = false, driveForced = false, parking = null, guard = null, circuits = null, customCircuits = [], placeSug = null, homeTr = null, fuelModel = null, yearSum = null, selfChk = null, coachT = null, driveP = null, fcast = null;
+let carCfg = (() => { try { return JSON.parse(localStorage.getItem('fst_car') || 'null'); } catch (e) { return null; } })(), fordSt = null, backups = null, favHist = null, advice = null, monthSum = null, engine = null, lastTrip = null, viajesPeriod = 'semana', tripFilter = 'todos', tripsAll = false, expenses = null, commute = null, places = [], tyrePrefs = null, tyreSet = null, deadlines = null, trackdays = null, driveDismissed = false, driveForced = false, parking = null, guard = null, circuits = null, customCircuits = [], placeSug = null, homeTr = null, fuelModel = null, yearSum = null, selfChk = null, coachT = null, driveP = null, fcast = null, fuelDisc = null;
 
 // ---------- Vibración (Android: vibrate; iPhone: truco del interruptor nativo) ----------
 const hapEl = (() => {
@@ -241,6 +241,7 @@ async function loadFor(t, force) {
   if (t === 'viajes') add('month', 600e3, async () => { monthSum = await api('/api/month'); });
   if (t === 'viajes') add('coach', 1800e3, async () => { coachT = await api('/api/coach').catch(() => null); });
   if (t === 'estado' && live && live.ignition && live.ignition !== 'off') add('drivenow', 60e3, async () => { driveP = await api('/api/drive-now').catch(() => null); });
+  if (t === 'datos' || t === 'ajustes') add('fueldisc', 3600e3, async () => { fuelDisc = (await api('/api/fuel-discounts')).list; });
   if (t === 'datos') add('forecast', 3600e3, async () => { fcast = await api('/api/forecast').catch(() => null); });
   if (t === 'ajustes') add('selfcheck', 300e3, async () => { selfChk = await api('/api/selfcheck').catch(() => null); });
   if (t === 'ajustes') add('placesug', 120e3, async () => { const [a, b] = await Promise.all([api('/api/places'), api('/api/places/suggest')]); places = a.places || []; placeSug = b.suggestions || []; });
@@ -1227,6 +1228,7 @@ function viewDatos() {
       <span class="col" style="gap:2px"><span style="font-size:15px;font-weight:600">${new Date(r.ts).toLocaleDateString('es-ES', { day: 'numeric', month: 'short' })}${r.station ? ' · ' + esc(r.station) : ''}${r.photo ? ' 📸' : ''}</span>
       <span style="font-size:12px;color:#7d858f"><span style="color:${(r.fuel || cfg.fuel) === '98' ? C.ac : '#9aa3ad'};font-weight:700">${r.fuel || cfg.fuel}</span> ·
       ${r.extra98 ? `<span style="color:${C.ac}">+${nf(r.extra98, 2)} € vs 95</span> · ` : ''}${nf(r.odometer)} km${r.l100 ? ' · ' + nf(r.l100, 1) + ' l/100' : ''}</span>
+      ${r.disc ? `<span style="font-size:12px;color:${C.ok}">Con descuento −${nf(r.disc, 1)} %: ${nf(r.price_total, 2)} € (en el surtidor ${nf(r.price_total / (1 - r.disc / 100), 2)} €)</span>` : ''}
       ${r.saved != null ? `<span style="font-size:12px;color:${r.saved >= 0 ? C.ok : C.wa}">${r.saved >= 0 ? 'Ahorraste ' + nf(r.saved, 2) : 'Pagaste ' + nf(-r.saved, 2)} € ${r.saved >= 0 ? 'frente a' : 'más que'} la media de la zona (${nf(r.zone.avg, 3)})${r.zone.min < r.price_l - 0.005 ? ` · la más barata: ${esc(r.zone.min_name)} ${nf(r.zone.min, 3)}` : ' · era la más barata'}</span>` : ''}</span>
       <span class="col" style="gap:2px;align-items:flex-end"><span class="m" style="font-size:18px;font-weight:700">${r.litres != null ? nf(r.litres, 1) + ' L' : 'Lleno'}</span>
       <span style="font-size:12px;color:${r.price_total || r.price_l ? C.mu : C.ac}">${r.price_total ? nf(r.price_total, 2) + ' €' + (r.price_auto ? ' · estimado' : ' · ' + nf(r.price_l, 3) + ' €/L') : r.price_l ? nf(r.price_l, 3) + ' €/L' : 'Añadir precio'}</span></span>
@@ -1589,6 +1591,13 @@ function viewAjustes() {
   </div>
   ${selfCheckCard(selfChk)}
   <div class="pn pad col" style="gap:10px">
+    <span class="k">Descuentos en gasolineras</span>
+    <p class="muted" style="margin:0;font-size:13px">Pon el precio del surtidor como siempre: si la gasolinera tiene descuento, la app guarda lo que pagaste de verdad.</p>
+    ${(fuelDisc || []).map((d, i) => `<div class="row" style="padding:6px 0;border-top:1px solid #1b1e22"><span style="font-size:15px">${esc(d.match)} · <b>−${nf(d.pct, 1)} %</b>${d.label ? ' <span style="color:#7d858f">(' + esc(d.label) + ')</span>' : ''}</span><button type="button" class="tag" data-ddel="${i}" style="min-height:34px;padding:0 12px;background:none;color:${C.bad}">Quitar</button></div>`).join('')}
+    <div class="g3" style="gap:8px"><label>Gasolinera<input id="dMatch" placeholder="Shell"></label><label>% descuento<input id="dPct" inputmode="decimal" placeholder="4"></label><label>Por qué<input id="dLabel" placeholder="Lidl Plus"></label></div>
+    <button type="button" class="btn sec" id="dAdd">Añadir descuento</button>
+  </div>
+  <div class="pn pad col" style="gap:10px">
     <span class="k">Tus lugares</span>
     ${places.length ? places.map(p => `<div class="row" style="padding:6px 0;border-top:1px solid #1b1e22"><span class="col" style="gap:2px"><span style="font-size:15px;font-weight:600">${esc(p.name)}</span><span style="font-size:12px;color:#7d858f">radio ${nf(Math.round(Math.max(p.r || 0.4, p.rl || 0) * 1000))} m${p.rl ? ' · aprendido de dónde aparcas' : ''}</span></span><button type="button" class="tag" data-pdel="${esc(p.name)}" style="min-height:34px;padding:0 12px;background:none;color:${C.bad}">Quitar</button></div>`).join('') : '<p class="muted" style="margin:0">Aún no tienes lugares. Guárdalos desde Estado → Aparcado.</p>'}
     ${placeSug && placeSug.length ? `<span class="k" style="margin-top:6px">Sitios donde aparcas a menudo</span>${placeSug.map((q, i) => `<div class="row" style="padding:6px 0;border-top:1px solid #1b1e22;gap:8px"><span class="col" style="gap:2px;min-width:0"><span style="font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis">${esc(q.name || (q.lat + ', ' + q.lon))}</span><span style="font-size:12px;color:#7d858f">${q.times} veces · última ${esc(dayLabel(q.last))}</span></span><span style="display:flex;gap:6px"><button type="button" class="tag" data-psave="${i}" style="min-height:34px;padding:0 12px;color:#0a0b0d;background:${C.ac};border-color:${C.ac}">Guardar</button><button type="button" class="tag" data-pdis="${i}" style="min-height:34px;padding:0 10px;background:none;color:#c9ced4">✕</button></span></div>`).join('')}` : ''}
@@ -1665,8 +1674,9 @@ function sheetHtml() {
       <label for="sLitres">Litros del tique<input id="sLitres" inputmode="decimal" value="${r.litres != null ? nf(r.litres, 2) : ''}" placeholder="41,00"></label>
       <p class="muted">Pon los litros reales del surtidor: si llenaste el depósito, con ellos se corrige el cálculo de consumo de los trayectos.</p>
       ${r.price_auto ? '<p class="muted">Precio calculado con la gasolinera más cercana. Corrígelo con el del tique si quieres.</p>' : ''}
-      <label for="sPrice">Precio total (€)<input id="sPrice" inputmode="decimal" value="${r.price_total != null ? nf(r.price_total, 2) : ''}" placeholder="52,30"></label>
+      <label for="sPrice">Precio del surtidor (€)<input id="sPrice" inputmode="decimal" value="${r.price_total != null ? nf(r.disc ? r.price_total / (1 - r.disc / 100) : r.price_total, 2) : ''}" placeholder="52,30"></label>
       <label for="sStation">Gasolinera<input id="sStation" value="${esc(r.station || '')}" placeholder="Repsol Centro"></label>
+      ${(() => { const d = (fuelDisc || []).find(x => String(r.station || '').toLowerCase().includes(x.match.toLowerCase())); const pct = r.disc || (d && d.pct); return pct ? `<label style="display:flex;gap:8px;align-items:center;font-size:14px"><input type="checkbox" id="sDisc" data-pct="${pct}" ${r.disc != null || d ? 'checked' : ''} style="width:auto"> Descuento −${nf(pct, 1)} %${d && d.label ? ' (' + esc(d.label) + ')' : ''}: se guarda lo que pagaste</label>` : ''; })()}
       ${fuelPick('sFuel', r.fuel || cfg.fuel)}
       <div class="btns"><button class="btn sec" type="button" data-close>Cancelar</button><button class="btn" type="submit">Guardar</button></div>
     </form>`;
@@ -2396,7 +2406,8 @@ function bindSheet() {
         sheet = null; flash(r.pending ? 'Apuntado: lo pongo en el repostaje cuando el coche lo detecte' : 'Repostaje guardado con la foto');
       } else if (sheet.type === 'refuel') {
         const price = $('#sPrice').value.trim();
-        await api('/api/refuels/' + sheet.item.ts, { method: 'POST', body: JSON.stringify({ price_total: price ? num(price) : null, station: $('#sStation').value.trim(), litres: $('#sLitres').value.trim() || null, fuel: fuelVal('sFuel') }) });
+        const dc = $('#sDisc');
+        await api('/api/refuels/' + sheet.item.ts, { method: 'POST', body: JSON.stringify({ price_total: price ? num(price) : null, station: $('#sStation').value.trim(), litres: $('#sLitres').value.trim() || null, fuel: fuelVal('sFuel'), ...(dc ? { discount_pct: dc.checked ? Number(dc.dataset.pct) : 0 } : {}) }) });
         refuels = await api('/api/refuels'); loaded.datos = Date.now();
         sheet = null; flash('Repostaje guardado');
       } else {
@@ -2446,6 +2457,16 @@ function bindSheet() {
   });
   const mic = $('#askMic'); if (mic) mic.onclick = () => listen();
   const spk = $('#askSpeak'); if (spk) spk.onchange = () => { speakOn = spk.checked; try { localStorage.setItem('fst_speak', speakOn ? '1' : ''); } catch (e) {} if (!speakOn && window.speechSynthesis) speechSynthesis.cancel(); };
+  const dad = $('#dAdd'); if (dad) dad.onclick = async () => {
+    const d = { match: $('#dMatch').value, pct: $('#dPct').value, label: $('#dLabel').value };
+    if (!d.match || !num(d.pct)) { flash('Pon la gasolinera y el %'); return; }
+    try { fuelDisc = (await api('/api/fuel-discounts', { method: 'POST', body: JSON.stringify({ list: [...(fuelDisc || []), d] }) })).list; flash('Descuento guardado'); } catch (e) { error = e.message; }
+    render();
+  };
+  document.querySelectorAll('[data-ddel]').forEach(b => b.onclick = async () => {
+    try { fuelDisc = (await api('/api/fuel-discounts', { method: 'POST', body: JSON.stringify({ list: (fuelDisc || []).filter((_, i) => i !== +b.dataset.ddel) }) })).list; } catch (e) { error = e.message; }
+    render();
+  });
   const scb = $('#scRun'); if (scb) scb.onclick = async () => {
     scb.disabled = true; scb.textContent = 'Revisando…';
     try { selfChk = await api('/api/selfcheck', { method: 'POST' }); loaded.trips = 0; flash(selfChk.runs[0].ai || 'Revisado'); } catch (e) { error = e.message; }

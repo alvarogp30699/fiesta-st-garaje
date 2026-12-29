@@ -105,6 +105,8 @@ const APP = {
       if (m === 'GET' && p === '/api/history') return json(await getHistory(env, clampInt(url.searchParams.get('days'), 1, 365, 7)));
       if (m === 'GET' && p === '/api/battery') return json(await getBattery(env, clampInt(url.searchParams.get('days'), 3, 90, 14)));
       if (m === 'GET' && p === '/api/refuels') return json(await getRefuels(env));
+      if (m === 'GET' && p === '/api/fuel-discounts') return json({ list: await fuelDiscounts(env) });
+      if (m === 'POST' && p === '/api/fuel-discounts') return json({ list: await saveFuelDiscounts(env, await req.json()) });
       if (m === 'POST' && (mt = p.match(/^\/api\/refuels\/(\d+)$/))) return json(await updateRefuel(env, +mt[1], await req.json()));
       if (m === 'POST' && p === '/api/pump/read') return json(await readPump(env, await req.json()));
       if (m === 'POST' && p === '/api/pump/save') return json(await savePump(env, await req.json()));
@@ -972,8 +974,10 @@ async function ingest(env, car, st) {
       const { list } = await fuelStationsNear(env, nr.lat, nr.lon);
       const near = list.map(s => ({ ...s, km: distKm(nr.lat, nr.lon, s.lat, s.lon) })).filter(s => s.km < 0.35 && s['p' + type]).sort((a, b) => a.km - b.km)[0];
       if (near) {
-        const price = near['p' + type];
+        const pct = discFor(await fuelDiscounts(env), near.name);
+        const price = round(near['p' + type] * (1 - pct / 100), 3);
         const total = round(price * nr.litres, 2);
+        if (pct) stmts.push(env.DB.prepare('UPDATE refuels SET disc = ? WHERE ts = ?').bind(pct, nr.ts));
         stmts.push(env.DB.prepare('UPDATE refuels SET price_total = ?, station = ?, price_auto = 1, fuel = COALESCE(fuel, ?) WHERE ts = ? AND price_total IS NULL').bind(total, near.name, String(type), nr.ts));
         const n = notes.find(x => x.tag === 'refuel');
         if (n) n.body = `${near.name}: unos ${fmt(nr.litres, 1)} L a ${fmt(price, 3)} €/L ≈ ${fmt(total, 2)} €. Toca para corregirlo.`;
@@ -1132,6 +1136,7 @@ async function prepare(env) {
   try { await db.prepare('ALTER TABLE trips ADD COLUMN elev TEXT').run(); } catch (e) { /* ya existe */ }
   try { await db.prepare('ALTER TABLE trips ADD COLUMN path TEXT').run(); } catch (e) { /* ya existe */ }
   try { await db.prepare('ALTER TABLE trips ADD COLUMN ghost INTEGER DEFAULT 0').run(); } catch (e) { /* ya existe */ }
+  try { await db.prepare('ALTER TABLE refuels ADD COLUMN disc REAL').run(); } catch (e) { /* ya existe */ }
   await db.prepare('CREATE TABLE IF NOT EXISTS geo (k TEXT PRIMARY KEY, name TEXT, at INTEGER)').run();
   const mc = await db.prepare('SELECT COUNT(*) AS n FROM maintenance').first();
   if (!mc.n) {
@@ -1340,6 +1345,16 @@ async function calibrateFuel(env, ts, litres) {
   return nf;
 }
 
+// Descuentos fijos en gasolineras (p. ej. Shell −4 % con Lidl Plus): se restan solos del precio del surtidor
+async function fuelDiscounts(env) { return (await kvJson(env, 'fuel_discounts')) || []; }
+async function saveFuelDiscounts(env, b) {
+  const list = (Array.isArray(b.list) ? b.list : []).map(d => ({ match: String(d.match || '').trim().slice(0, 30), pct: Number(String(d.pct || '').replace(',', '.')), label: String(d.label || '').trim().slice(0, 30) || null }))
+    .filter(d => d.match && d.pct > 0 && d.pct < 50).slice(0, 10);
+  await env.DB.prepare("INSERT OR REPLACE INTO kv VALUES ('fuel_discounts', ?)").bind(JSON.stringify(list)).run();
+  return list;
+}
+function discFor(list, station) { const s = String(station || '').toLowerCase(); const d = list.find(x => s.includes(x.match.toLowerCase())); return d ? d.pct : 0; }
+
 async function updateRefuel(env, ts, body) {
   if (body.litres != null && body.litres !== '') {
     const l = Number(String(body.litres).replace(',', '.'));
@@ -1348,13 +1363,18 @@ async function updateRefuel(env, ts, body) {
     await calibrateFuel(env, ts, l);
     try { await reconcileTank(env, ts); } catch (e) { console.error('reconcile', e); }
   }
-  const price = body.price_total === null || body.price_total === '' ? null : Number(body.price_total);
+  let price = body.price_total === null || body.price_total === '' ? null : Number(body.price_total);
   if (price !== null && !(price > 0 && price < 1000)) throw httpError('El precio no es válido', 400);
   const station = body.station ? String(body.station).slice(0, 80) : null;
+  // El precio que llega es el del surtidor; si esa gasolinera tiene descuento, se guarda lo que pagaste de verdad
+  const pct = body.discount_pct != null && body.discount_pct !== '' ? Math.max(0, Math.min(50, Number(body.discount_pct) || 0)) : discFor(await fuelDiscounts(env), station);
+  const f = 1 - pct / 100;
+  if (price !== null) price = round(price * f, 2);
+  await env.DB.prepare('UPDATE refuels SET disc = ? WHERE ts = ?').bind(pct || null, ts).run();
   if (body.price_l != null && body.price_l !== '') {
     const pl = Number(String(body.price_l).replace(',', '.'));
-    if (pl > 0.5 && pl < 4) await env.DB.prepare('UPDATE refuels SET price_l = ? WHERE ts = ?').bind(pl, ts).run();
-  }
+    if (pl > 0.5 && pl < 4) await env.DB.prepare('UPDATE refuels SET price_l = ? WHERE ts = ?').bind(round(pl * f, 3), ts).run();
+  } else if (price !== null) await env.DB.prepare('UPDATE refuels SET price_l = NULL WHERE ts = ?').bind(ts).run();
   if (body.fuel === '95' || body.fuel === '98') await env.DB.prepare('UPDATE refuels SET fuel = ? WHERE ts = ?').bind(body.fuel, ts).run();
   const r = await env.DB.prepare('UPDATE refuels SET price_total = ?, station = ?, price_auto = 0 WHERE ts = ?').bind(price, station, ts).run();
   if (!r.meta.changes) throw httpError('Repostaje no encontrado', 404);
