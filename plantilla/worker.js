@@ -195,7 +195,8 @@ const APP = {
         const list = Object.entries(mm).filter(([k]) => k !== 'position').map(([k, v]) => {
           const x = Array.isArray(v) ? v[0] : v;
           const val = x && x.value !== undefined ? x.value : x;
-          return { name: k, at: x && x.updateTime || null, value: typeof val === 'object' ? JSON.stringify(val).slice(0, 80) : String(val).slice(0, 80) };
+          const full = ['indicators', 'customMetrics', 'tirePressure', 'configurations'].includes(k);
+          return { name: k, at: x && x.updateTime || null, value: typeof val === 'object' ? JSON.stringify(full ? v : val).slice(0, full ? 3000 : 80) : String(val).slice(0, 80) };
         }).sort((a, b) => a.name.localeCompare(b.name));
         return json({ count: list.length, list, model: CAR_MODEL || null });
       }
@@ -535,6 +536,7 @@ function mapTelemetry(data) {
     battery_soc: num(val('batteryStateOfCharge')),
     parking_brake: val('parkingBrakeStatus') ? /ON|ENGAGED/i.test(String(val('parkingBrakeStatus'))) : null,
     alarm: val('alarmStatus') || null,
+    indicators: parseIndicators(m.indicators),
     speed_kmh: running ? Math.round((num(val('speed')) || 0) * 3.6) : 0, // Ford la manda en m/s
     gear: running ? (GEARS[String(gearRaw).toUpperCase()] ?? gearRaw ?? gearFrom(Math.round((num(val('speed')) || 0) * 3.6), num(val('engineSpeed')))) : null,
     rpm: running ? Math.round(num(val('engineSpeed')) || 0) : 0,
@@ -773,6 +775,36 @@ function mockCar(now) {
   };
 }
 
+// Testigos del cuadro que algunos coches (p. ej. el Focus Mk4) mandan a Ford en "indicators"
+const IND_NAMES = {
+  checkEngine: 'Testigo de motor (avería)', malfunctionIndicator: 'Testigo de motor (avería)', engineMalfunction: 'Testigo de motor (avería)', mil: 'Testigo de motor (avería)',
+  oilPressure: 'Presión de aceite', lowOilPressure: 'Presión de aceite', oilLevel: 'Nivel de aceite', engineOilLevel: 'Nivel de aceite',
+  engineCoolantTemp: 'Temperatura del motor alta', engineOverheat: 'Temperatura del motor alta', coolantLevel: 'Nivel de refrigerante',
+  batteryCharge: 'Carga de batería', chargingSystem: 'Carga de batería', lowBattery: 'Batería baja',
+  brakeSystem: 'Sistema de frenos', brakeFluid: 'Líquido de frenos', antilockBrake: 'ABS', abs: 'ABS', brakeWear: 'Desgaste de pastillas',
+  airbag: 'Airbag', restraint: 'Airbag / pretensores', tirePressure: 'Presión de neumáticos', lowTirePressure: 'Presión de neumáticos', tpms: 'Presión de neumáticos',
+  lowFuel: 'Poca gasolina', washerFluid: 'Líquido limpiaparabrisas', lowWasherFluid: 'Líquido limpiaparabrisas',
+  serviceDue: 'Revisión pendiente', oilChange: 'Cambio de aceite', powerSteering: 'Dirección asistida', steering: 'Dirección', tractionControl: 'Control de tracción',
+  electronicStabilityControl: 'Control de estabilidad', esc: 'Control de estabilidad', particulateFilter: 'Filtro de partículas', dpf: 'Filtro de partículas',
+  glowPlug: 'Calentadores', transmission: 'Cambio', adaptiveCruiseControl: 'Control de crucero adaptativo', cruiseControl: 'Control de crucero',
+  laneKeeping: 'Asistente de carril', parkAid: 'Ayuda de aparcamiento', frontCollision: 'Aviso de colisión', blindSpot: 'Ángulo muerto'
+};
+// Los que son de asistencia (no avería): se enseñan si fallan, pero no se avisa al móvil por estar activos
+const IND_INFO = /cruise|lane|parkAid|blindSpot|collision|light|beam|fog|turn/i;
+function parseIndicators(ind) {
+  if (!ind || typeof ind !== 'object') return null;
+  const on = [];
+  for (const [k, v0] of Object.entries(ind)) {
+    const v = v0 && typeof v0 === 'object' && 'value' in v0 ? v0.value : v0;
+    const val = v && typeof v === 'object' ? (v.value ?? v.state ?? v.status ?? JSON.stringify(v)) : v;
+    const active = val === true || /^(ON|TRUE|ACTIVE|WARNING|FAULT|ALERT|1|LOW|HIGH)$/i.test(String(val)) || /WARN|FAULT|FAIL|LOW/i.test(String(val));
+    if (!active) continue;
+    const name = IND_NAMES[k] || k.replace(/([A-Z])/g, ' $1').replace(/^./, c => c.toUpperCase()).trim();
+    on.push({ key: k, name, value: String(val).slice(0, 30), info: IND_INFO.test(k) && !/FAULT|FAIL|WARN/i.test(String(val)), ts: v0 && v0.updateTime ? Date.parse(v0.updateTime) || null : null });
+  }
+  return { on, total: Object.keys(ind).length };
+}
+
 function carAlerts(c) {
   const running = c.ignition !== 'off';
   const out = {};
@@ -786,6 +818,7 @@ function carAlerts(c) {
   if (!running && c.locked === false) out.unlocked = 'El coche está aparcado sin cerrar';
   const open = [...(c.doors_open || []), ...(c.windows_open || [])];
   if (!running && open.length) out.open = 'Abierto: ' + open.join(', ');
+  for (const i of (c.indicators && c.indicators.on) || []) if (!i.info) out['ind_' + i.key] = `Testigo encendido: ${i.name}${/^(ON|TRUE|1)$/i.test(i.value) ? '' : ' (' + i.value.toLowerCase() + ')'}`;
   if (c.fuel_pct != null && c.fuel_pct < FUEL_MIN) out.fuel = `Queda poco combustible (${Math.round(c.fuel_pct)} %, unos ${c.range_km} km)`;
   return out;
 }
