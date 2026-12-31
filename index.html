@@ -703,7 +703,7 @@ function viewMotor(c) {
     <div class="pn col" style="padding:12px;gap:6px;border-radius:12px"><span class="k">Batería</span><span class="m" style="font-size:22px;font-weight:700">${c.battery_v != null ? nf(c.battery_v, 1) : c.battery_soc != null ? nf(c.battery_soc) + '%' : '—'}</span><span style="font-size:11px;color:${running ? (c.battery_v >= 13.4 ? C.ok : C.wa) : '#7d858f'}">${running ? (c.battery_v >= 13.4 ? 'Cargando' : 'Carga baja') : 'En reposo'}</span></div>
   </div>
   ${engineSections()}
-  ${powerCard(engine && engine.power)}
+  ${engine && engine.has_rpm === false ? '' : powerCard(engine && engine.power)}
   ${trackPrepCard()}
   <div class="pn pad col" style="gap:10px">
     <div class="row"><span class="k">Modo circuito</span>${c.track ? `<span class="tag" style="color:${C.ac};border-color:#4a4210">${c.track.auto ? esc(c.track.circuit) : 'Activo hasta las ' + hm(c.track.until)}</span>` : ''}</div>
@@ -1010,7 +1010,8 @@ function viewTrip(t) {
       </div></div>`;
   }
   const st = t.stats, ser = (t.series || []).filter(p => p.ts);
-  const chart = (title, key, o) => ser.filter(p => p[key] != null).length > 2 ? `<div class="pn pad col" style="gap:8px"><span class="k">${title}</span>${lineChart(ser.filter(p => p[key] != null), key, { dayTicks: false, label: title, ...o })}</div>` : '';
+  // Si el coche no manda ese dato (todo a 0), no se pinta la gráfica
+  const chart = (title, key, o) => ser.filter(p => p[key] != null).length > 2 && ser.some(p => p[key]) ? `<div class="pn pad col" style="gap:8px"><span class="k">${title}</span>${lineChart(ser.filter(p => p[key] != null), key, { dayTicks: false, label: title, ...o })}</div>` : '';
   const gearTotal = st && st.gears ? Object.values(st.gears).reduce((a, b) => a + b, 0) : 0;
   const gears = gearTotal ? `<div class="pn pad col" style="gap:10px"><span class="k">Marchas (calculadas por velocidad y rpm)</span>
     <div style="display:flex;gap:6px;align-items:flex-end;height:70px">${Array.from({ length: Math.max(6, ...Object.keys(st.gears).map(Number)) }, (_, i) => i + 1).map(g => { const n = st.gears[g] || 0, pc = n / gearTotal; return `<div class="col" style="flex:1;align-items:center;gap:4px"><div style="width:100%;height:${Math.max(3, pc * 54)}px;background:${g === 6 ? C.ac : '#3a4048'};border-radius:4px"></div><span class="m" style="font-size:12px;color:#7d858f">${g}ª</span></div>`; }).join('')}</div></div>` : '';
@@ -1032,8 +1033,8 @@ function viewTrip(t) {
   ${coachCard(t)}
   <div class="pn" style="padding:4px 16px">
     ${trow('Velocidad media', nf(t.avg_speed), 'km/h')}${trow('Velocidad punta', t.max_speed_low ? '—' : nf(t.max_speed), 'km/h', true)}
-    ${trow('Régimen máximo', nf(t.max_rpm), 'rpm')}${st && st.cruise_rpm ? trow('Rpm a 110–125 km/h', nf(st.cruise_rpm), 'rpm') : ''}
-    ${trow('Motor máximo', nf(t.max_oil), '°C')}${st && st.warm_min != null ? trow('A temperatura en', nf(st.warm_min), 'min') : ''}
+    ${t.max_rpm ? trow('Régimen máximo', nf(t.max_rpm), 'rpm') : ''}${st && st.cruise_rpm ? trow('Rpm a 110–125 km/h', nf(st.cruise_rpm), 'rpm') : ''}
+    ${t.max_oil ? trow('Motor máximo', nf(t.max_oil), '°C') : ''}${st && st.warm_min != null ? trow('A temperatura en', nf(st.warm_min), 'min') : ''}
     ${t.circuit || t.rpm_high_pct ? trow('Sobre 4.000 rpm', nf(t.rpm_high_pct), '%') : ''}
     ${st && st.highway_pct != null ? `<div class="col" style="gap:8px;padding:10px 0;border-top:1px solid #1b1e22"><span class="k">Tipo de vía (por km)</span>
       <div style="display:flex;height:8px;border-radius:5px;overflow:hidden;gap:2px"><div style="flex:${st.highway_pct};background:${C.blue}"></div><div style="flex:${st.road_pct ?? 0};background:${C.ok}"></div><div style="flex:${st.city_pct};background:${C.wa}"></div></div>
