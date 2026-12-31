@@ -195,7 +195,12 @@ const APP = {
         const list = Object.entries(mm).filter(([k]) => k !== 'position').map(([k, v]) => {
           const x = Array.isArray(v) ? v[0] : v;
           const val = x && x.value !== undefined ? x.value : x;
-          const full = ['indicators', 'customMetrics', 'tirePressure', 'configurations'].includes(k);
+          // Los testigos se enseñan resumidos: cuáles hay y cuáles están encendidos
+          if (k === 'indicators' && v && typeof v === 'object') {
+            const ks = Object.keys(v), on = ks.filter(n => { const y = v[n]; return y && (y.value === true || /^(ON|TRUE|ACTIVE)$/i.test(String(y.value))); });
+            return { name: k, at: null, value: `${ks.length} testigos · encendidos: ${on.length ? on.join(', ') : 'ninguno'} · lista: ${ks.join(', ')}` };
+          }
+          const full = ['customMetrics', 'tirePressure', 'configurations'].includes(k);
           return { name: k, at: x && x.updateTime || null, value: typeof val === 'object' ? JSON.stringify(full ? v : val).slice(0, full ? 3000 : 80) : String(val).slice(0, 80) };
         }).sort((a, b) => a.name.localeCompare(b.name));
         return json({ count: list.length, list, model: CAR_MODEL || null });
@@ -787,10 +792,22 @@ const IND_NAMES = {
   serviceDue: 'Revisión pendiente', oilChange: 'Cambio de aceite', powerSteering: 'Dirección asistida', steering: 'Dirección', tractionControl: 'Control de tracción',
   electronicStabilityControl: 'Control de estabilidad', esc: 'Control de estabilidad', particulateFilter: 'Filtro de partículas', dpf: 'Filtro de partículas',
   glowPlug: 'Calentadores', transmission: 'Cambio', adaptiveCruiseControl: 'Control de crucero adaptativo', cruiseControl: 'Control de crucero',
-  laneKeeping: 'Asistente de carril', parkAid: 'Ayuda de aparcamiento', frontCollision: 'Aviso de colisión', blindSpot: 'Ángulo muerto'
+  laneKeeping: 'Asistente de carril', parkAid: 'Ayuda de aparcamiento', frontCollision: 'Aviso de colisión', blindSpot: 'Ángulo muerto',
+  // Nombres que manda Ford en el Focus Mk4 (y otros modelos conectados)
+  airFilterMinder: 'Filtro de aire sucio', airSuspensionRideControlFault: 'Fallo de la suspensión', allWheelDriveDisabled: 'Tracción total desactivada',
+  antiTheft: 'Antirrobo', antilockBrake: 'ABS', blindSpotDetection: 'Detector de ángulo muerto', brakeWarning: 'Testigo de frenos',
+  chargeSystemFault: 'Fallo de carga de la batería (alternador)', checkFuelCap: 'Tapón de gasolina mal cerrado', checkFuelFillInlet: 'Boca de llenado mal cerrada',
+  electronicParkingBrakeWarning: 'Freno de mano eléctrico', engineCoolantOverTemp: 'Motor demasiado caliente', fastenSeatBeltWarning: 'Cinturón sin abrochar',
+  forwardCollisionWarning: 'Aviso de colisión frontal', fuelDoorOpen: 'Tapa de gasolina abierta', hillStartAssistWarning: 'Asistente de arranque en pendiente',
+  lowEngineOilPressure: 'Presión de aceite baja', lowFuelLevel: 'Poca gasolina', lowWasherFluidLevel: 'Poco líquido limpiaparabrisas', malfunctionIndicatorLight: 'Testigo de motor (avería)',
+  outsideTempLow: 'Riesgo de hielo', parkAidMalfunction: 'Fallo de los sensores de aparcamiento', passiveEntryPassiveStartWarning: 'Llave no detectada',
+  powertrainMalfunction: 'Fallo del motor o del cambio', restraintsIndicatorWarning: 'Airbag', serviceSteering: 'Revisar dirección', serviceSoon: 'Revisión pronto',
+  tirePressureMonitorSystemWarning: 'Presión de neumáticos', tractionControlDisabled: 'Control de tracción desconectado', tractionControlEvent: 'Control de tracción actuando',
+  transmissionWarning: 'Aviso del cambio', waterInFuel: 'Agua en el combustible', headlampWarning: 'Faro fundido', bulbFailure: 'Bombilla fundida', lampFailure: 'Bombilla fundida',
+  stopStartWarning: 'Start-stop', laneKeepingAid: 'Asistente de carril', trailerBrake: 'Freno del remolque', electricTrailerBrakeConnection: 'Freno del remolque'
 };
 // Los que son de asistencia (no avería): se enseñan si fallan, pero no se avisa al móvil por estar activos
-const IND_INFO = /cruise|lane|parkAid|blindSpot|collision|light|beam|fog|turn/i;
+const IND_INFO = /cruise|lane|parkAid(?!Malfunction)|blindSpotDetection|collision|beam|fog|turn|seatBelt|antiTheft|tractionControlEvent|stopStart|diesel|trailer|allWheel|airSuspension|xev|charger(?!SystemFault)/i;
 function parseIndicators(ind) {
   if (!ind || typeof ind !== 'object') return null;
   const on = [];
