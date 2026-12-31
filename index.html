@@ -823,6 +823,7 @@ function engineSections() {
       <div class="col" style="gap:7px">${e.tips.map(t => `<div style="display:grid;grid-template-columns:16px 1fr;gap:6px;font-size:13px;line-height:1.35"><span style="color:${ic[t.k][1]};font-weight:700">${ic[t.k][0]}</span><span>${esc(t.t)}</span></div>`).join('')}</div>
     </div>
   </div>
+  ${!e.has_rpm ? `<div class="pn pad col" style="gap:6px"><span class="k">Vueltas, marchas y alternador</span><p class="muted" style="margin:0">Tu coche no le manda a Ford las vueltas del motor${e.has_speed ? '' : ' ni la velocidad'} mientras conduces, así que esto no se puede calcular. Pasa en algunos modelos (por ejemplo el Focus ST Mk4). Los trayectos, la gasolina, los km y el resto siguen funcionando con el cuentakilómetros y el GPS.</p></div>` : `
   <div class="pn pad col" style="gap:8px">
     <span class="k">Tiempo en cada franja de vueltas</span>
     ${hbars(e.rpm_bands, totR, it => ({ 'Ralentí': C.mu, '1.100–2.000': C.blue, '2.000–2.500': '#2ee59d', '2.500–3.000': '#c9d45a', '3.000–4.000': C.ac, '4.000–5.000': C.wa, '+5.000': C.bad })[it.label] || C.ac)}
@@ -834,20 +835,20 @@ function engineSections() {
     <span class="k">Velocidad y vueltas · con las marchas</span>
     ${scatterSvg(e)}
     <span class="muted" style="font-size:11px">Cada punto es una lectura. Las líneas son tus 6 marchas (calibradas con tu coche). Los puntos fuera de las líneas son embrague pisado o cambiando.</span>
-  </div>
+  </div>`}
   <div class="pn pad col" style="gap:6px">
     <span class="k">Calentamiento por trayecto</span>
-    ${warmSvg(e.warm)}
+    ${e.temp_ok === false ? `<p class="muted" style="margin:0">${e.temp_max_long != null ? `La temperatura que manda tu coche${e.temp_src ? ' (' + esc(e.temp_src) + ')' : ''} no pasa de ${nf(e.temp_max_long)} °C ni en trayectos de más de 25 min, así que no sirve para saber cuándo se calienta el motor.` : 'Tu coche no manda la temperatura del motor.'}</p>` : warmSvg(e.warm)}
     ${e.max_temp_trips.some(t => t.t >= 108) ? `<span style="font-size:12px;color:${C.bad}">⛔ Algún trayecto pasó de 108 °C.</span>` : `<span class="muted" style="font-size:12px">Temperatura máxima en estos trayectos: ${nf(Math.max(...e.max_temp_trips.map(t => t.t)))} °C (normal hasta ~105).</span>`}
   </div>
   <div class="pn pad col" style="gap:10px"><div class="row"><span class="k">Batería · mínimo diario parado</span>${trendTag(battery)}</div>
     ${batteryBars(battery && battery.days)}
     <p class="muted">Por debajo de 12,2 V (línea roja) la batería sufre. Si baja día a día con el coche parado, revísala antes de que no arranque.</p></div>
-  <div class="pn pad col" style="gap:6px">
+  ${e.has_rpm === false ? '' : `<div class="pn pad col" style="gap:6px">
     <div class="row"><span class="k">Alternador · tensión en marcha</span>${e.alt_avg != null ? `<span class="m" style="font-weight:700;color:${e.alt_avg >= 13.5 ? C.ok : C.wa}">${nf(e.alt_avg, 2)} V</span>` : ''}</div>
     ${e.alternator.length >= 2 ? lineChart(e.alternator, 'v', { min: 12.5, max: 15, fmt: v => nf(v, 1), color: C.blue, label: 'Tensión media en marcha por trayecto' }) : '<p class="muted">Hacen falta un par de trayectos más.</p>'}
     <span class="muted" style="font-size:11px">Normal entre 13,8 y 14,7 V. Si va bajando por debajo de 13,5 V, revisa alternador y batería.</span>
-  </div>
+  </div>`}
   <div class="pn pad col" style="gap:6px">
     <div class="row"><span class="k">Vida del aceite</span>${e.oil.length ? `<span class="m" style="font-weight:700">${nf(e.oil[e.oil.length - 1].pct)} %</span>` : ''}</div>
     ${e.oil.length >= 2 ? lineChart(e.oil, 'pct', { min: 0, max: 100, fmt: v => nf(v), color: C.ok, label: 'Vida del aceite' }) : ''}
@@ -855,10 +856,10 @@ function engineSections() {
   </div>
   <div class="k" style="padding:6px 2px 0">Récords del motor</div>
   <div class="g3">
-    ${rec('Rpm máx.', r.max_rpm != null ? nf(r.max_rpm) : '—', 'rpm', C.ac)}
+    ${e.has_rpm === false ? '' : rec('Rpm máx.', r.max_rpm != null ? nf(r.max_rpm) : '—', 'rpm', C.ac)}
     ${rec('Temp. máx.', r.max_temp != null ? nf(r.max_temp) : '—', '°C')}
-    ${rec('+4.000 rpm', nf(r.over4000_min), 'min')}
-    ${rec('Crucero 120', r.cruise_rpm != null ? nf(r.cruise_rpm) : '—', 'rpm')}
+    ${e.has_rpm === false ? '' : rec('+4.000 rpm', nf(r.over4000_min), 'min')}
+    ${e.has_rpm === false ? '' : rec('Crucero 120', r.cruise_rpm != null ? nf(r.cruise_rpm) : '—', 'rpm')}
     ${rec('Arranques frío', nf(r.cold_starts_month), 'este mes')}
     ${rec('Sin calentar', r.short_pct != null ? nf(r.short_pct) : '—', '% tray.', r.short_pct > 25 ? C.wa : null)}
   </div>`;
@@ -1622,7 +1623,7 @@ function viewAjustes() {
   <div class="pn pad col" style="gap:10px">
     <span class="k">Diagnóstico: cierre, puertas y ventanas</span>
     <p class="muted" style="margin:0">Si la app dice que el coche está abierto y no lo está, toca aquí con el coche cerrado y manda una captura (o el texto copiado) a quien te pasó la app.</p>
-    <div class="btns"><button class="btn sec" id="dbgLocks">Ver lo que manda Ford</button><button class="btn sec" id="dbgComms">Comunicación con el coche</button><button class="btn sec" id="dbgCopy" style="display:none">Copiar</button></div>
+    <div class="btns"><button class="btn sec" id="dbgLocks">Ver lo que manda Ford</button><button class="btn sec" id="dbgComms">Comunicación con el coche</button><button class="btn sec" id="dbgMetrics">Datos que manda el coche</button><button class="btn sec" id="dbgCopy" style="display:none">Copiar</button></div>
     <pre id="dbgOut" style="display:none;white-space:pre-wrap;word-break:break-all;font-size:11px;max-height:320px;overflow:auto;background:#0f1114;border-radius:10px;padding:10px;margin:0"></pre>
   </div>
   <div class="pn pad col" style="gap:12px">
@@ -2151,6 +2152,15 @@ function bindSettings() {
       $('#dbgCopy').style.display = '';
       $('#dbgCopy').onclick = async () => { const b = $('#dbgCopy'); try { await navigator.clipboard.writeText(out.textContent); b.textContent = 'Copiado ✓'; } catch (e) { b.textContent = 'No se ha podido copiar'; } };
     } catch (e) { out.textContent = 'Error: ' + e.message + (/404/.test(e.message) ? ' (el servidor aún no tiene esta versión)' : ''); }
+  };
+  const dm = $('#dbgMetrics'); if (dm) dm.onclick = async () => {
+    const out = $('#dbgOut'); if (!out) return;
+    out.style.display = 'block'; out.textContent = 'Cargando…';
+    try {
+      const r = await api('/api/debug/metrics');
+      out.textContent = `${r.count} datos que manda el coche a Ford${r.model ? ' (' + r.model + ')' : ''}:\n\n` + r.list.map(x => `${x.name}: ${x.value}${x.at ? '  · ' + new Date(x.at).toLocaleString('es-ES') : ''}`).join('\n');
+      const cp = $('#dbgCopy'); if (cp) cp.style.display = '';
+    } catch (e) { out.textContent = e.message; }
   };
   const dl = $('#dbgLocks'); if (dl) dl.onclick = async () => {
     const out = $('#dbgOut'); out.style.display = 'block'; out.textContent = 'Cargando…';

@@ -188,6 +188,17 @@ const APP = {
         const pnt = await fordPaint(env);
         return json({ paint: pnt, car: await carConfig(env) });
       }
+      if (m === 'GET' && p === '/api/debug/metrics') {
+        // Qué datos manda este coche a Ford (nombres, última hora y un valor de ejemplo; sin la posición)
+        const raw = await kvJson(env, 'ford_raw');
+        const mm = (raw && raw.metrics) || {};
+        const list = Object.entries(mm).filter(([k]) => k !== 'position').map(([k, v]) => {
+          const x = Array.isArray(v) ? v[0] : v;
+          const val = x && x.value !== undefined ? x.value : x;
+          return { name: k, at: x && x.updateTime || null, value: typeof val === 'object' ? JSON.stringify(val).slice(0, 80) : String(val).slice(0, 80) };
+        }).sort((a, b) => a.name.localeCompare(b.name));
+        return json({ count: list.length, list, model: CAR_MODEL || null });
+      }
       if (m === 'GET' && p === '/api/debug/locks') {
         const row = await env.DB.prepare("SELECT ts, data FROM snapshots WHERE data LIKE '%raw_locks%' ORDER BY ts DESC LIMIT 1").first();
         const d = row ? JSON.parse(row.data) : {};
@@ -2084,7 +2095,7 @@ async function engineStats(env, days) {
     const k = c.data_ts || c.ts; if (seen.has(k)) continue; seen.add(k);
     const trip = trips.find(t => k >= t.start_ts - 60e3 && k <= t.end_ts + 60e3);
     if (!trip) continue;
-    S.push({ ts: k, trip, spd: c.speed_kmh || 0, rpm: c.rpm || 0, temp: c.oil_c ?? c.coolant_c ?? null, bat: c.battery_v, gear: gearFrom(c.speed_kmh, c.rpm), thr: c.throttle_pct || 0, kw: powerKw(c) });
+    S.push({ ts: k, trip, spd: c.speed_kmh || 0, rpm: c.rpm || 0, temp: c.oil_c ?? c.coolant_c ?? null, tsrc: c.oil_c != null ? 'aceite' : c.coolant_c != null ? 'refrigerante' : null, bat: c.battery_v, gear: gearFrom(c.speed_kmh, c.rpm), thr: c.throttle_pct || 0, kw: powerKw(c) });
   }
   // Potencia: la de banco (Ajustes) y la que se usa de verdad (estimada con vueltas y acelerador)
   const pw = S.filter(p => p.kw != null);
@@ -2118,8 +2129,15 @@ async function engineStats(env, days) {
       cold_start: temps.length ? temps[0] < 40 : null, max_temp: Math.max(t.max_oil || 0, ...temps, 0) || null,
       alt_v: alt.length ? r2(alt.reduce((a, b) => a + b, 0) / alt.length) : null, cold_revs: cold.length ? Math.max(...cold.map(p => p.rpm)) : null };
   });
+  // Qué manda de verdad este coche: algunos (p. ej. el Focus ST Mk4) no dan a Ford las vueltas ni la velocidad
+  const hasRpm = S.some(p => p.rpm > 0), hasSpeed = S.some(p => p.spd > 0);
+  const tsrc = (S.find(p => p.tsrc) || {}).tsrc || null;
+  // Si en trayectos de más de 25 min nunca llega a 80 °C, esa temperatura no sirve para saber si el motor se calienta
+  const longT = per.filter(p => { const t = trips.find(x => x.id === p.id); return t && (t.duration_s || 0) >= 25 * 60 && p.max_temp != null; });
+  const tempOk = per.some(p => p.max_temp != null && p.max_temp >= OIL_WARM) || (!longT.length && per.some(p => p.max_temp != null));
+  const tempMaxLong = longT.length ? Math.max(...longT.map(p => p.max_temp)) : null;
   const road = per.filter(p => !p.track);
-  const short = road.filter(p => !p.reached);
+  const short = tempOk ? road.filter(p => !p.reached) : [];
   const coldRev = road.filter(p => p.cold_revs);
   const hot = per.filter(p => p.max_temp != null && p.max_temp >= 108);
   const altS = per.filter(p => p.alt_v != null);
@@ -2127,11 +2145,13 @@ async function engineStats(env, days) {
   const altLow = altAvg != null && altAvg < 13.5;
   // Nota de cuidado del motor
   let score = 100; const tips = [];
-  if (road.length) {
+  if (road.length && !tempOk) tips.push({ k: 'w', t: tempMaxLong != null ? `La temperatura que manda tu coche no pasa de ${fmt(tempMaxLong)} °C ni en trayectos largos, así que no sirve para saber si el motor se calienta: no cuenta en la nota.` : 'Tu coche no manda la temperatura del motor: no se puede saber si se calienta.' });
+  if (road.length && !hasRpm) tips.push({ k: 'w', t: 'Tu coche no le manda a Ford las vueltas del motor, así que no se pueden ver las revoluciones, las marchas ni el alternador.' });
+  if (road.length && (tempOk || hasRpm)) {
     const sp = short.length / road.length, cp = coldRev.length / road.length;
-    if (sp > 0.25) { score -= Math.min(25, Math.round((sp - 0.25) * 60)); tips.push({ k: 'w', t: `${Math.round(sp * 100)} % de trayectos sin llegar a temperatura: el aceite no se calienta del todo y acumula humedad y gasolina. Haz al menos un trayecto de 20 min seguidos a la semana.` }); }
+    if (!tempOk) {} else if (sp > 0.25) { score -= Math.min(25, Math.round((sp - 0.25) * 60)); tips.push({ k: 'w', t: `${Math.round(sp * 100)} % de trayectos sin llegar a temperatura: el aceite no se calienta del todo y acumula humedad y gasolina. Haz al menos un trayecto de 20 min seguidos a la semana.` }); }
     else tips.push({ k: 'ok', t: `Casi todos tus trayectos llegan a temperatura (${Math.round((1 - sp) * 100)} %).` });
-    if (coldRev.length) { score -= Math.min(30, Math.round(cp * 80) + 5); tips.push({ k: 'w', t: `${coldRev.length} trayecto${coldRev.length > 1 ? 's' : ''} con más de 3.000 rpm en frío (máx. ${fmt(Math.max(...coldRev.map(p => p.cold_revs)))} rpm). El turbo y el aceite sufren: espera a ${OIL_WARM}° antes de apretar.` }); }
+    if (!hasRpm || !tempOk) {} else if (coldRev.length) { score -= Math.min(30, Math.round(cp * 80) + 5); tips.push({ k: 'w', t: `${coldRev.length} trayecto${coldRev.length > 1 ? 's' : ''} con más de 3.000 rpm en frío (máx. ${fmt(Math.max(...coldRev.map(p => p.cold_revs)))} rpm). El turbo y el aceite sufren: espera a ${OIL_WARM}° antes de apretar.` }); }
     else tips.push({ k: 'ok', t: 'Nunca lo has subido de vueltas en frío. 👌' });
   }
   if (hot.length) { score -= Math.min(30, hot.length * 15); tips.push({ k: 'x', t: `${hot.length} vez${hot.length > 1 ? 'es' : ''} la temperatura pasó de 108 °C. Revisa el nivel de refrigerante y que el electroventilador funcione.` }); }
@@ -2152,7 +2172,7 @@ async function engineStats(env, days) {
   const total_s = trips.reduce((a, t) => a + (t.duration_s || 0), 0);
   const month0 = new Date(Date.now() + tzOff(Date.now())); month0.setUTCDate(1); month0.setUTCHours(0, 0, 0, 0);
   return {
-    days, samples: live.length, trips: per.length, score, tips,
+    days, samples: live.length, trips: per.length, score, tips, has_rpm: hasRpm, has_speed: hasSpeed, temp_ok: tempOk, temp_src: tsrc, temp_max_long: tempMaxLong,
     rpm_bands: rpmBands, gears, gear_ratios: GEAR_KMH_PER_1000, gear_first: GEAR_FIRST, scatter, power,
     warm: per.filter(p => p.warm_min != null || !p.reached).map(p => ({ id: p.id, ts: p.ts, min: p.warm_min, reached: p.reached, km: p.km })),
     max_temp_trips: per.map(p => ({ id: p.id, ts: p.ts, t: p.max_temp })).filter(p => p.t),
@@ -2163,7 +2183,7 @@ async function engineStats(env, days) {
       over4000_min: Math.round(live.filter(p => p.rpm >= 4000).length / Math.max(1, live.length) * total_s / 60),
       cruise_rpm: cruise.length ? Math.round(cruise.reduce((a, p) => a + p.rpm, 0) / cruise.length) : null,
       cold_starts_month: per.filter(p => p.cold_start && p.ts >= month0.getTime() - 3600e3).length,
-      short_pct: road.length ? Math.round(short.length / road.length * 100) : null
+      short_pct: road.length && tempOk ? Math.round(short.length / road.length * 100) : null
     }
   };
 }
@@ -3195,6 +3215,7 @@ async function aiVision(env, prompt, img, max = 600) {
 async function coachFacts(env, t) {
   const { series, stats } = await tripSeries(env, t);
   const mv = series.filter(p => p.spd > 0);
+  if (series.length >= 3 && !series.some(p => p.spd > 0 || p.rpm > 0)) return { nodata: true };
   if (mv.length < 3) return null;
   const n = mv.length;
   const share = f => Math.round(mv.filter(f).length / n * 100);
@@ -3223,6 +3244,7 @@ async function coachTrip(env, id, regen) {
   if (t.ghost || t.track) return { id, none: t.ghost ? 'Sin datos de este trayecto' : 'En circuito no se dan consejos de ahorro' };
   const f = c && c.facts && !regen ? c.facts : await coachFacts(env, t);
   if (!f) return { id, none: 'Pocos datos para dar consejos (el coche mandó muy pocas lecturas)' };
+  if (f.nodata) return { id, none: 'Tu coche no le manda a Ford la velocidad ni las vueltas mientras conduces, así que no se pueden dar consejos de conducción.' };
   let tips = null;
   const txt = await aiText(env, [
     { role: 'system', content: `Eres un instructor de conducción eficiente y segura. El coche es un ${CAR_LABEL} (${CAR_MODEL || 'gasolina'}, 6 marchas${CAR_HP ? ', ' + CAR_HP + ' CV' : ''}). Con los datos medidos de un viaje, da 2 o 3 consejos concretos en español, cada uno en una línea que empiece por "- ", con números de los datos. Si algo se hizo bien, dilo en uno de ellos. No inventes datos que no estén. Nada de saludos. Las lecturas son cada ~2 minutos, así que habla de tendencias, no de momentos exactos.` },
@@ -3249,7 +3271,8 @@ async function coachTrend(env) {
   let made = 0;
   for (const t of tr) {
     if (have['coach_' + t.id] || made >= 12) continue;
-    const f = await coachFacts(env, t); made++;
+    const f0 = await coachFacts(env, t); made++;
+    const f = f0 && !f0.nodata ? f0 : null;
     const o = { id: t.id, score: f ? f.score : null, facts: f, at: Date.now() };
     have['coach_' + t.id] = o;
     await env.DB.prepare('INSERT OR REPLACE INTO kv VALUES (?, ?)').bind('coach_' + t.id, JSON.stringify(o)).run();
