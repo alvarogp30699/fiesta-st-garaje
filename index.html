@@ -2145,7 +2145,7 @@ function bindSettings() {
     const NAMES = { statusRefreshCommand: 'Pedir estado', lockCommand: 'Cerrar', unlockCommand: 'Abrir', deviceWakeup: 'Despertar módem', configurationUpdate: 'Configuración', remoteStartCommand: 'Arranque remoto' };
     const f = t => t ? new Date(t).toLocaleString('es-ES', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '—';
     try {
-      const d = await api('/api/debug/comms');
+      const d = await apiDirect('/api/debug/comms');
       out.textContent = `Módem: ${d.conn ? (/DISCONN/i.test(d.conn.state) ? 'desconectado / dormido' : 'conectado') + ' desde ' + f(d.conn.ts) : '—'}\n\n` +
         `Lo que dice Ford de las últimas órdenes:\n${d.states.map(x => `· ${f(x.ts)}  ${NAMES[x.name] || x.name}: ${x.to}${x.msg ? '\n    ' + x.msg : ''}`).join('\n') || '—'}\n\n` +
         `Peticiones de esta app:\n${d.requests.slice().reverse().map(x => `· ${f(x.ts)}  ${x.why} → HTTP ${x.http}`).join('\n') || '—'}`;
@@ -2157,15 +2157,15 @@ function bindSettings() {
     const out = $('#dbgOut'); if (!out) return;
     out.style.display = 'block'; out.textContent = 'Cargando…';
     try {
-      const r = await api('/api/debug/metrics');
-      out.textContent = `${r.count} datos que manda el coche a Ford${r.model ? ' (' + r.model + ')' : ''}:\n\n` + r.list.map(x => `${x.name}: ${x.value}${x.at ? '  · ' + new Date(x.at).toLocaleString('es-ES') : ''}`).join('\n');
+      const r = await apiDirect('/api/debug/metrics');
+      out.textContent = `${r.count} datos que manda el coche a Ford${r.model ? ' (' + r.model + ')' : ''} · leído ahora (${new Date().toLocaleTimeString('es-ES')}):\n\n` + r.list.map(x => `${x.name}: ${x.value}${x.at ? '  · ' + new Date(x.at).toLocaleString('es-ES') : ''}`).join('\n');
       const cp = $('#dbgCopy'); if (cp) cp.style.display = '';
     } catch (e) { out.textContent = e.message; }
   };
   const dl = $('#dbgLocks'); if (dl) dl.onclick = async () => {
     const out = $('#dbgOut'); out.style.display = 'block'; out.textContent = 'Cargando…';
     try {
-      const d = await api('/api/debug/locks');
+      const d = await apiDirect('/api/debug/locks');
       out.textContent = `Dato de: ${d.ts ? new Date(d.ts).toLocaleString('es-ES') : '—'}\nCerrado según la app: ${d.locked}\nEl coche mandó el cierre a las: ${d.lock_ts ? new Date(d.lock_ts).toLocaleString('es-ES') : '—'}\nPeticiones al coche: ${(d.refreshes || []).slice(-6).map(x => new Date(x.ts).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' }) + ' ' + x.why + ' (' + x.http + ')').join(', ') || 'ninguna'}\nPuertas abiertas: ${d.doors_open.join(', ') || 'ninguna'}\nVentanas abiertas: ${d.windows_open.join(', ') || 'ninguna'}\n\n` + JSON.stringify(d.raw, null, 1);
       $('#dbgCopy').style.display = '';
       $('#dbgCopy').onclick = async () => { const b = $('#dbgCopy'); try { await navigator.clipboard.writeText(out.textContent); b.textContent = 'Copiado ✓'; } catch (e) { b.textContent = 'No se ha podido copiar'; } };
